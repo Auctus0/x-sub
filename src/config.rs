@@ -79,6 +79,14 @@ pub struct OverlayConfig {
     pub window_w: f32,
     pub window_h: f32,
     pub is_locked: bool, // Mouse pass-through ve yer degistirilemezlik
+    #[serde(default = "default_text_align")]
+    pub text_align_x: f32, // Alan icindeki yatay konum: 0.0 (Sol) .. 0.5 (Orta) .. 1.0 (Sag)
+    #[serde(default = "default_text_align")]
+    pub text_align_y: f32, // Alan icindeki dikey konum: 0.0 (Ust) .. 0.5 (Orta) .. 1.0 (Alt)
+}
+
+fn default_text_align() -> f32 {
+    0.5
 }
 
 impl Default for OverlayConfig {
@@ -93,6 +101,8 @@ impl Default for OverlayConfig {
             window_w: 1200.0,
             window_h: 160.0,
             is_locked: true,
+            text_align_x: 0.5,
+            text_align_y: 0.5,
         }
     }
 }

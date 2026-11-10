@@ -13,6 +13,7 @@ pub enum DragMode {
     None,
     DrawingNew,
     Move,
+    MoveText,
     ResizeNW,
     ResizeN,
     ResizeNE,
@@ -28,6 +29,7 @@ pub struct RoiSelectorView {
     pub drag_mode: DragMode,
     pub drag_start_pos: Option<Pos2>,
     pub initial_rect: Option<Rect>,
+    pub initial_text_pos: Option<Pos2>,
     /// Dis ekran karartma opakligi (%0 = tamamen seffaf, %100 = simsiyah)
     pub backdrop_opacity: f32,
     /// Secim kutusunun ic arka plan opakligi (%0 = tamamen seffaf)
@@ -41,6 +43,7 @@ impl Default for RoiSelectorView {
             drag_mode: DragMode::None,
             drag_start_pos: None,
             initial_rect: None,
+            initial_text_pos: None,
             backdrop_opacity: 0.0, // Varsayilan olarak %0 (hicbir siyahlik yok, tamamen seffaf overlay)
             box_fill_opacity: 0.08, // Sadece secilen mavi kutu cok hafif belli olsun (%8)
         }
@@ -63,9 +66,23 @@ impl RoiSelectorView {
         self.drag_mode = DragMode::None;
         self.drag_start_pos = None;
         self.initial_rect = None;
+        self.initial_text_pos = None;
     }
 
-    fn hit_test(rect: Rect, pos: Pos2) -> DragMode {
+    fn compute_text_preview_rect(rect: Rect, text_size: Vec2, config: &AppConfig) -> Rect {
+        let area_rect = rect.shrink2(Vec2::new(10.0, 6.0));
+        let free_w = (area_rect.width() - text_size.x).max(0.0);
+        let free_h = (area_rect.height() - text_size.y).max(0.0);
+        let align_x = config.overlay.text_align_x.clamp(0.0, 1.0);
+        let align_y = config.overlay.text_align_y.clamp(0.0, 1.0);
+        let pos = Pos2::new(
+            (area_rect.min.x + free_w * align_x).round(),
+            (area_rect.min.y + free_h * align_y).round(),
+        );
+        Rect::from_min_size(pos, text_size)
+    }
+
+    fn hit_test(rect: Rect, text_hit_rect: Option<Rect>, pos: Pos2) -> DragMode {
         let min = rect.min;
         let max = rect.max;
 
@@ -93,6 +110,8 @@ impl RoiSelectorView {
             DragMode::ResizeW
         } else if near_right && within_y {
             DragMode::ResizeE
+        } else if text_hit_rect.map(|tr| tr.contains(pos)).unwrap_or(false) {
+            DragMode::MoveText
         } else if rect.contains(pos) {
             DragMode::Move
         } else {
@@ -122,7 +141,7 @@ impl RoiSelectorView {
             DragMode::ResizeNE | DragMode::ResizeSW => CursorIcon::ResizeNeSw,
             DragMode::ResizeN | DragMode::ResizeS => CursorIcon::ResizeVertical,
             DragMode::ResizeE | DragMode::ResizeW => CursorIcon::ResizeHorizontal,
-            DragMode::Move => CursorIcon::Grab,
+            DragMode::Move | DragMode::MoveText => CursorIcon::Grab,
             DragMode::DrawingNew => CursorIcon::Crosshair,
             DragMode::None => CursorIcon::Default,
         }
@@ -181,13 +200,31 @@ impl RoiSelectorView {
             }
         }
 
+        let preview_sample = "Altyazi Metni Konumu (Alan icinde istediginiz yere surukleyin)";
+        let preview_font = FontId::new(
+            config.overlay.font_size.round().clamp(14.0, 42.0),
+            egui::FontFamily::Name("subtitle_bold".into()),
+        );
+        let preview_max_w = self
+            .current_rect
+            .map(|r| (r.width() - 20.0).max(120.0))
+            .unwrap_or(400.0);
+        let preview_galley =
+            ui.painter()
+                .layout(preview_sample.to_string(), preview_font, Color32::WHITE, preview_max_w);
+        let preview_text_size = preview_galley.size();
+        let preview_text_rect = self
+            .current_rect
+            .map(|r| Self::compute_text_preview_rect(r, preview_text_size, config));
+        let preview_hit_rect = preview_text_rect.map(|tr| tr.expand2(Vec2::new(12.0, 6.0)));
+
         // Imlec gorunumunu guncelle
         if let Some(pos) = hover_pos {
             if !top_bar_rect.contains(pos) {
                 let mode = if self.drag_mode != DragMode::None {
                     self.drag_mode
                 } else if let Some(r) = self.current_rect {
-                    Self::hit_test(r, pos)
+                    Self::hit_test(r, preview_hit_rect, pos)
                 } else {
                     DragMode::DrawingNew
                 };
@@ -210,7 +247,7 @@ impl RoiSelectorView {
             if let Some(pos) = interact_pos {
                 if !top_bar_rect.contains(pos) {
                     let mode = if let Some(r) = self.current_rect {
-                        Self::hit_test(r, pos)
+                        Self::hit_test(r, preview_hit_rect, pos)
                     } else {
                         DragMode::DrawingNew
                     };
@@ -218,6 +255,7 @@ impl RoiSelectorView {
                         self.drag_mode = mode;
                         self.drag_start_pos = Some(pos);
                         self.initial_rect = self.current_rect;
+                        self.initial_text_pos = preview_text_rect.map(|tr| tr.min);
                         if mode == DragMode::DrawingNew {
                             self.current_rect = Some(Rect::from_two_pos(pos, pos));
                         }
@@ -230,6 +268,29 @@ impl RoiSelectorView {
                 match self.drag_mode {
                     DragMode::DrawingNew => {
                         self.current_rect = Some(Rect::from_two_pos(start, pos));
+                    }
+                    DragMode::MoveText => {
+                        if let (Some(r), Some(init_tpos)) =
+                            (self.current_rect, self.initial_text_pos)
+                        {
+                            let area_rect = r.shrink2(Vec2::new(10.0, 6.0));
+                            let free_w = (area_rect.width() - preview_text_size.x).max(0.0);
+                            let free_h = (area_rect.height() - preview_text_size.y).max(0.0);
+                            let new_rel_x =
+                                (init_tpos.x - area_rect.min.x + delta.x).clamp(0.0, free_w);
+                            let new_rel_y =
+                                (init_tpos.y - area_rect.min.y + delta.y).clamp(0.0, free_h);
+                            config.overlay.text_align_x = if free_w > 1.0 {
+                                (new_rel_x / free_w).clamp(0.0, 1.0)
+                            } else {
+                                0.5
+                            };
+                            config.overlay.text_align_y = if free_h > 1.0 {
+                                (new_rel_y / free_h).clamp(0.0, 1.0)
+                            } else {
+                                0.5
+                            };
+                        }
                     }
                     DragMode::Move => {
                         if let Some(init) = self.initial_rect {
@@ -413,6 +474,27 @@ impl RoiSelectorView {
                     StrokeKind::Inside,
                 );
             }
+
+            // Alan icindeki suruklenebilir Altyazi Metni Konum Onizlemesi
+            let t_rect = Self::compute_text_preview_rect(rect, preview_text_size, config);
+            let t_box = t_rect.expand2(Vec2::new(10.0, 5.0));
+            painter.rect_filled(
+                t_box,
+                CornerRadius::same(5),
+                Color32::from_rgba_unmultiplied(18, 18, 22, 185),
+            );
+            painter.rect_stroke(
+                t_box,
+                CornerRadius::same(5),
+                Stroke::new(1.2_f32, Color32::from_rgb(0x4e, 0xc9, 0xb0)),
+                StrokeKind::Inside,
+            );
+            painter.galley(
+                t_rect.min + Vec2::new(1.0, 1.0),
+                preview_galley.clone(),
+                Color32::BLACK,
+            );
+            painter.galley(t_rect.min, preview_galley, Color32::WHITE);
 
             // Koordinat ve boyut bilgisi etiketi (Fiziksel ekran pikseli)
             let info_text = format!(

@@ -238,17 +238,18 @@ impl eframe::App for XSubApp {
                 .with_decorations(false)
                 .with_always_on_top();
 
-            // Sadece ekranda hicbir metin yokken ve kilitliyken tiklamalari arkaya gecir;
+            // Ekranda hicbir metin yokken tiklamalari her zaman arkaya gecir;
             // metin varken kullanici dogrudan metinden tutup surukleyebilsin!
-            if self.translated_text.trim().is_empty() && self.config.overlay.is_locked {
+            if self.translated_text.trim().is_empty() {
                 overlay_builder = overlay_builder.with_mouse_passthrough(true);
             }
 
             let current_sub = self.translated_text.clone();
             ctx.show_viewport_immediate(overlay_id, overlay_builder, |ctx, _class| {
-                // Windows'ta bu pencerenin DWM cam seffafligini aktiflestir (siyah arka plani onler)
-                // ve kendi ekran yakalamamizda gorunmemesi icin WDA_EXCLUDEFROMCAPTURE uygula
-                prepare_transparent_overlay_window("x-sub Altyazi Katmani");
+                // Windows'ta bu pencerenin DWM cam seffafligini aktiflestir (siyah arka plani onler).
+                // Ekran paylasimi (Discord, OBS vb.) ve ekran goruntusu (SS) alirken altyazinin gorunmesi
+                // icin exclude_from_capture = false (WDA_NONE) kullanilir.
+                prepare_transparent_overlay_window("x-sub Altyazi Katmani", false);
 
                 if subtitle_updated {
                     ctx.request_repaint();
@@ -288,7 +289,7 @@ impl eframe::App for XSubApp {
                 .with_taskbar(false);
 
             ctx.show_viewport_immediate(roi_id, roi_builder, |ctx, _class| {
-                prepare_transparent_overlay_window("x-sub Bolge Secici");
+                prepare_transparent_overlay_window("x-sub Bolge Secici", true);
 
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE.fill(egui::Color32::TRANSPARENT))
@@ -341,8 +342,9 @@ impl eframe::App for XSubApp {
 /// Windows API ile yardimci overlay pencerelerinin:
 /// 1. DWM cam seffafligini (DwmExtendFrameIntoClientArea + DwmEnableBlurBehindWindow) zorunlu aktiflestirir,
 ///    boylece OpenGL alpha=0 oldugunda Windows'un siyah arka plan gostermesini %100 engeller.
-/// 2. Ekran yakalamadan (BitBlt / DXGI) haric tutar (WDA_EXCLUDEFROMCAPTURE).
-fn prepare_transparent_overlay_window(title: &str) {
+/// 2. exclude_from_capture = false ise WDA_NONE uygulayarak ekran paylasimi (Discord/OBS) ve
+///    ekran goruntusu (SS) araclarinda altyazinin gorunmesini saglar.
+fn prepare_transparent_overlay_window(title: &str, exclude_from_capture: bool) {
     use std::collections::HashSet;
     use std::mem::size_of;
     use std::sync::Mutex;
@@ -356,6 +358,7 @@ fn prepare_transparent_overlay_window(title: &str) {
     use windows::Win32::UI::Controls::MARGINS;
     use windows::Win32::UI::WindowsAndMessaging::{
         FindWindowW, GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+        WDA_NONE,
     };
 
     static INITIALIZED_HWNDS: Mutex<Option<HashSet<isize>>> = Mutex::new(None);
@@ -418,12 +421,17 @@ fn prepare_transparent_overlay_window(title: &str) {
                     set.insert(key);
                 }
 
-                // 3. Ekran yakalamadan haric tutmayi her zaman dogrula (pencere yeniden acilsa bile)
+                // 3. Ekran yakalama gorunurlugu (WDA_NONE: SS ve ekran paylasiminda gorunur)
+                let target_affinity = if exclude_from_capture {
+                    WDA_EXCLUDEFROMCAPTURE
+                } else {
+                    WDA_NONE
+                };
                 let mut current = 0u32;
                 if GetWindowDisplayAffinity(hwnd, &mut current).is_ok()
-                    && current != WDA_EXCLUDEFROMCAPTURE.0
+                    && current != target_affinity.0
                 {
-                    let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+                    let _ = SetWindowDisplayAffinity(hwnd, target_affinity);
                 }
             }
         }
@@ -454,6 +462,7 @@ fn run_worker_thread(
     let mut prev_frame: Option<(RgbaImage, u64)> = None;
     let mut last_text = String::new();
     let mut last_spoken_text = String::new(); // Ekrandan silinse bile son cevrilen repligi hatirlar
+    let mut last_translated_text = String::new(); // Kendi cevirdigimiz Turkce metni tekrar okumayi onler
     let mut last_valid_seen: Option<Instant> = None;
     let mut empty_since: Option<Instant> = None;
     let mut empty_frame_count: usize = 0;
@@ -474,6 +483,7 @@ fn run_worker_thread(
                     if roi_changed {
                         last_text.clear();
                         last_spoken_text.clear();
+                        last_translated_text.clear();
                         last_valid_seen = None;
                         empty_since = None;
                         empty_frame_count = 0;
@@ -483,6 +493,7 @@ fn run_worker_thread(
                 WorkerCommand::ClearSubtitle => {
                     last_text.clear();
                     last_spoken_text.clear();
+                    last_translated_text.clear();
                     last_valid_seen = None;
                     empty_since = None;
                     empty_frame_count = 0;
@@ -494,6 +505,7 @@ fn run_worker_thread(
                         prev_frame = None;
                         last_text.clear();
                         last_spoken_text.clear();
+                        last_translated_text.clear();
                         last_valid_seen = None;
                         empty_since = None;
                         empty_frame_count = 0;
@@ -582,10 +594,17 @@ fn run_worker_thread(
                                 empty_frame_count = 0;
                                 empty_since = None;
 
+                                // Eger yedek masaustu yakalama (BitBlt) devreye girdiyse ve ekranda kendi
+                                // gosterdigimiz Turkce ceviri metnini okuduysak (%68+ benzerlik), bunu yoksay!
+                                let is_own_translation = !last_translated_text.is_empty()
+                                    && calculate_text_similarity(&cleaned, &last_translated_text)
+                                        >= 0.68;
+
                                 // Fuzzy Similarity kontrolu: Eger su an ekranda olan metinle %84+ ayniysa
                                 // ufak bir OCR titremesidir, hicbir islem yapma!
-                                let is_active_duplicate = !last_text.is_empty()
-                                    && calculate_text_similarity(&cleaned, &last_text) >= 0.84;
+                                let is_active_duplicate = is_own_translation
+                                    || (!last_text.is_empty()
+                                        && calculate_text_similarity(&cleaned, &last_text) >= 0.84);
 
                                 // Eger altyazi max_hold_timeout yuzunden ekrandan gizlendiyse ama oyun
                                 // sahnesinde ayni replik hala duruyorsa (last_spoken_text ile %84+ ayniysa),
@@ -602,6 +621,7 @@ fn run_worker_thread(
                                                 >= Duration::from_secs(config.max_hold_timeout_secs)
                                             {
                                                 last_text.clear();
+                                                last_translated_text.clear();
                                                 last_valid_seen = None;
                                                 let _ = evt_tx.send(WorkerEvent::SubtitleCleared);
                                             }
@@ -626,6 +646,7 @@ fn run_worker_thread(
                                             Ok(res) => {
                                                 let trans_ms =
                                                     trans_start.elapsed().as_millis() as u64;
+                                                last_translated_text = res.translated_text.clone();
                                                 let _ = evt_tx_clone.send(
                                                     WorkerEvent::SubtitleUpdate {
                                                         original: cleaned_clone,
@@ -679,6 +700,7 @@ fn run_worker_thread(
                                     if elapsed_empty >= delay || empty_frame_count >= 2 {
                                         last_text.clear();
                                         last_spoken_text.clear(); // Gercekten bos ekran goruldugunde sifirla
+                                        last_translated_text.clear();
                                         last_valid_seen = None;
                                         empty_since = None;
                                         empty_frame_count = 0;
@@ -699,6 +721,7 @@ fn run_worker_thread(
                                     >= Duration::from_secs(config.max_hold_timeout_secs)
                                 {
                                     last_text.clear();
+                                    last_translated_text.clear();
                                     last_valid_seen = None;
                                     empty_since = None;
                                     empty_frame_count = 0;

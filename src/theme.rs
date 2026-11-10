@@ -1,108 +1,170 @@
-use egui::{Color32, CornerRadius, Stroke, Visuals};
+use egui::{Color32, CornerRadius, FontFamily, FontId, Rect, Shape, Stroke, StrokeKind, TextStyle, Ui, Visuals};
 
-/// Sistemdeki Segoe UI Semibold / Bold fontunu yukleyerek Turkce (ğ, ü, ş, ı, ö, ç, İ)
-/// ve tum Latin karakterlerin şeffaf katman uzerinde de net, keskin ve bozulmadan cizilmesini garanti eder.
+/// Sistemdeki Segoe UI Semibold (seguisb.ttf) fontunu birincil arayuz fontu olarak yukler.
+/// Tum etiketler, butonlar, acilir menuler ve altyazi katmani 13px Tok (Semibold) gorunume kavusur.
 pub fn configure_turkish_fonts(ctx: &egui::Context) {
-    // Ana arayuz icin normal Segoe UI, Altyazi icin kalin/okunakli Segoe UI Semibold (seguisb.ttf)
-    let regular_bytes = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf")
-        .or_else(|_| std::fs::read(r"C:\Windows\Fonts\arial.ttf"));
-    let bold_bytes = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf")
+    let semibold_bytes = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf")
         .or_else(|_| std::fs::read(r"C:\Windows\Fonts\segoeuib.ttf"))
-        .or_else(|_| std::fs::read(r"C:\Windows\Fonts\arialbd.ttf"));
+        .or_else(|_| std::fs::read(r"C:\Windows\Fonts\segoeui.ttf"))
+        .or_else(|_| std::fs::read(r"C:\Windows\Fonts\arial.ttf"));
 
     let mut fonts = egui::FontDefinitions::default();
 
-    if let Ok(bytes) = regular_bytes {
-        fonts.font_data.insert(
-            "segoe_ui_tr".to_owned(),
-            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-        );
-        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            family.insert(0, "segoe_ui_tr".to_owned());
-        }
-        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-            family.push("segoe_ui_tr".to_owned());
-        }
-    }
+    if let Ok(bytes) = semibold_bytes {
+        let font_data = std::sync::Arc::new(egui::FontData::from_owned(bytes));
+        fonts
+            .font_data
+            .insert("segoe_ui_semibold".to_owned(), font_data.clone());
+        fonts
+            .font_data
+            .insert("subtitle_bold_tr".to_owned(), font_data);
 
-    if let Ok(bytes) = bold_bytes {
-        fonts.font_data.insert(
-            "subtitle_bold_tr".to_owned(),
-            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-        );
+        if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
+            family.insert(0, "segoe_ui_semibold".to_owned());
+        }
+        if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
+            family.insert(0, "segoe_ui_semibold".to_owned());
+        }
         fonts.families.insert(
-            egui::FontFamily::Name("subtitle_bold".into()),
-            vec!["subtitle_bold_tr".to_owned(), "segoe_ui_tr".to_owned()],
+            FontFamily::Name("subtitle_bold".into()),
+            vec!["subtitle_bold_tr".to_owned()],
         );
     }
 
     ctx.set_fonts(fonts);
 }
 
-/// Profesyonel, goz yormayan mat koyu tema (JetBrains / VS Code tarzi).
-/// Sifir neon, sifir parilti, sifir emoji/dekoratif susleme.
+/// Win32 Koyu Tema (Varyant 4) ve Segoe UI Semibold 13px Tok tipografi.
 pub fn apply_minimal_dark_theme(ctx: &egui::Context) {
     configure_turkish_fonts(ctx);
     let mut visuals = Visuals::dark();
 
-    // Ana arka plan ve panel renkleri (Mat koyu grafit)
-    visuals.panel_fill = Color32::from_rgb(0x1e, 0x1e, 0x1e);
-    visuals.window_fill = Color32::from_rgb(0x25, 0x25, 0x26);
-    visuals.faint_bg_color = Color32::from_rgb(0x2a, 0x2d, 0x2e);
-    visuals.extreme_bg_color = Color32::from_rgb(0x18, 0x18, 0x18);
+    visuals.panel_fill = COLOR_BG_PANEL;
+    visuals.window_fill = COLOR_BG_PANEL;
+    visuals.faint_bg_color = Color32::from_rgb(0x28, 0x28, 0x28);
+    visuals.extreme_bg_color = Color32::from_rgb(0x14, 0x14, 0x14);
 
-    // Kenarliklar ve ayirici cizgiler
-    visuals.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x3e, 0x3e, 0x42));
-    visuals.widgets.noninteractive.bg_stroke =
-        Stroke::new(1.0_f32, Color32::from_rgb(0x33, 0x33, 0x37));
+    visuals.window_stroke = Stroke::new(1.0_f32, COLOR_BORDER_CARD);
+    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(0x1c, 0x1c, 0x1c);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, COLOR_BORDER_CARD);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT_NORMAL);
 
-    // Normal butonlar / girdiler
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x2d, 0x2d, 0x30);
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x3e, 0x3e, 0x42));
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0xd4, 0xd4, 0xd4));
+    // Standart Win32 Buton ve Girdiler (#2d2d2d zemin, #484848 kenarlik)
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x2d, 0x2d, 0x2d);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x48, 0x48, 0x48));
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT_NORMAL);
 
-    // Uzerine gelindiginde (Hover)
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x3e, 0x3e, 0x42);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x00, 0x7a, 0xcc));
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0xff, 0xff, 0xff));
+    // Hover
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x38, 0x38, 0x38);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x5a, 0x5a, 0x5a));
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT_BRIGHT);
 
-    // Tiklandiginda / Aktif (Active)
-    visuals.widgets.active.bg_fill = Color32::from_rgb(0x00, 0x7a, 0xcc);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x00, 0x98, 0xff));
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0xff, 0xff, 0xff));
+    // Aktif / Secili (#0067c0)
+    visuals.widgets.active.bg_fill = COLOR_ACCENT_BLUE;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x33, 0x99, 0xff));
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT_BRIGHT);
 
-    // Secili alanlar
-    visuals.selection.bg_fill = Color32::from_rgb(0x26, 0x4f, 0x78);
-    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x00, 0x7a, 0xcc));
+    visuals.widgets.open.bg_fill = Color32::from_rgb(0x32, 0x32, 0x32);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, COLOR_ACCENT_BLUE);
+    visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, COLOR_TEXT_BRIGHT);
 
-    // Metin renkleri
-    visuals.override_text_color = Some(Color32::from_rgb(0xd4, 0xd4, 0xd4));
+    visuals.selection.bg_fill = COLOR_ACCENT_BLUE;
+    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(0x33, 0x99, 0xff));
 
-    // Keskin, hafif yuvarlatilmis kose yapisi (abartisiz)
-    visuals.window_corner_radius = CornerRadius::same(4);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(2);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(2);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(2);
-    visuals.widgets.active.corner_radius = CornerRadius::same(2);
+    visuals.override_text_color = Some(COLOR_TEXT_NORMAL);
+
+    // Keskin Win32 kose yapisi
+    visuals.window_corner_radius = CornerRadius::ZERO;
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::ZERO;
+    visuals.widgets.inactive.corner_radius = CornerRadius::ZERO;
+    visuals.widgets.hovered.corner_radius = CornerRadius::ZERO;
+    visuals.widgets.active.corner_radius = CornerRadius::ZERO;
+    visuals.widgets.open.corner_radius = CornerRadius::ZERO;
 
     ctx.set_visuals(visuals);
 
-    // Kompakt pencere duzeni icin sikistirilmis bosluklar
+    // Tum metin stillerini 13px Segoe UI Semibold olarak sabitle
     let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(6.0, 4.0);
-    style.spacing.button_padding = egui::vec2(6.0, 2.5);
-    style.spacing.window_margin = egui::Margin::same(6);
+    let font_13 = FontId::new(13.0, FontFamily::Proportional);
+    style.text_styles.insert(TextStyle::Body, font_13.clone());
+    style.text_styles.insert(TextStyle::Button, font_13.clone());
+    style.text_styles.insert(TextStyle::Monospace, font_13.clone());
+    style.text_styles.insert(TextStyle::Small, font_13.clone());
+    style.text_styles.insert(TextStyle::Heading, font_13);
+
+    style.spacing.item_spacing = egui::vec2(6.0, 5.0);
+    style.spacing.button_padding = egui::vec2(8.0, 3.0);
+    style.spacing.window_margin = egui::Margin::same(8);
     ctx.set_style(style);
 }
 
-// Renk sabitleri
-pub const COLOR_TEXT_MUTED: Color32 = Color32::from_rgb(0x85, 0x85, 0x85);
-pub const COLOR_TEXT_NORMAL: Color32 = Color32::from_rgb(0xd4, 0xd4, 0xd4);
+/// Klasik Win32 GroupBox (<fieldset><legend>Baslik</legend>...</fieldset>) cizici.
+pub fn win32_groupbox<R>(
+    ui: &mut Ui,
+    title: &str,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let border_idx = ui.painter().add(Shape::Noop);
+    let legend_bg_idx = ui.painter().add(Shape::Noop);
+    let legend_text_idx = ui.painter().add(Shape::Noop);
+
+    let inner_margin = egui::Margin {
+        left: 10,
+        right: 10,
+        top: 16,
+        bottom: 9,
+    };
+
+    let frame_resp = egui::Frame::NONE.inner_margin(inner_margin).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add_contents(ui)
+    });
+
+    let rect = frame_resp.response.rect;
+    let border_rect = Rect::from_min_max(egui::pos2(rect.min.x, rect.min.y + 7.0), rect.max);
+
+    let galley = ui.painter().layout_no_wrap(
+        title.to_string(),
+        FontId::new(13.0, FontFamily::Proportional),
+        COLOR_TEXT_NORMAL,
+    );
+    let text_pos = egui::pos2(rect.min.x + 8.0, rect.min.y - 1.0);
+    let bg_rect = Rect::from_min_size(
+        egui::pos2(text_pos.x - 4.0, rect.min.y),
+        egui::vec2(galley.size().x + 8.0, galley.size().y),
+    );
+
+    ui.painter().set(
+        border_idx,
+        Shape::rect_stroke(
+            border_rect,
+            CornerRadius::ZERO,
+            Stroke::new(1.0_f32, COLOR_BORDER_CARD),
+            StrokeKind::Inside,
+        ),
+    );
+    ui.painter().set(
+        legend_bg_idx,
+        Shape::rect_filled(bg_rect, CornerRadius::ZERO, COLOR_BG_PANEL),
+    );
+    ui.painter().set(
+        legend_text_idx,
+        Shape::galley(text_pos, galley, COLOR_TEXT_NORMAL),
+    );
+
+    frame_resp.inner
+}
+
+pub const COLOR_BG_PANEL: Color32 = Color32::from_rgb(0x22, 0x22, 0x22);
+pub const COLOR_BG_CARD: Color32 = Color32::from_rgb(0x22, 0x22, 0x22);
+pub const COLOR_BG_STATUS: Color32 = Color32::from_rgb(0x18, 0x18, 0x18);
+pub const COLOR_BORDER_CARD: Color32 = Color32::from_rgb(0x40, 0x40, 0x40);
+
+pub const COLOR_TEXT_MUTED: Color32 = Color32::from_rgb(0x9e, 0x9e, 0x9e);
+pub const COLOR_TEXT_NORMAL: Color32 = Color32::from_rgb(0xe0, 0xe0, 0xe0);
 pub const COLOR_TEXT_BRIGHT: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
 
-pub const COLOR_STATUS_OK: Color32 = Color32::from_rgb(0x4e, 0xc9, 0xb0); // Mat turkuaz/yesil
-pub const COLOR_STATUS_WARN: Color32 = Color32::from_rgb(0xce, 0x91, 0x78); // Mat kehribar/turuncu
-pub const COLOR_STATUS_ERR: Color32 = Color32::from_rgb(0xf4, 0x47, 0x47); // Mat kirmizi
-pub const COLOR_ACCENT_BLUE: Color32 = Color32::from_rgb(0x00, 0x7a, 0xcc); // Mat celik mavisi
-pub const COLOR_BG_CARD: Color32 = Color32::from_rgb(0x25, 0x25, 0x26);
-pub const COLOR_BORDER_CARD: Color32 = Color32::from_rgb(0x3e, 0x3e, 0x42);
+pub const COLOR_STATUS_OK: Color32 = Color32::from_rgb(0x4e, 0xc9, 0xb0);
+pub const COLOR_STATUS_WARN: Color32 = Color32::from_rgb(0xce, 0x91, 0x78);
+pub const COLOR_STATUS_ERR: Color32 = Color32::from_rgb(0xd8, 0x3b, 0x1e);
+pub const COLOR_ACCENT_BLUE: Color32 = Color32::from_rgb(0x00, 0x67, 0xc0);

@@ -47,16 +47,16 @@ async fn main() -> eframe::Result {
     // 5. Normal GUI Arayuzu (Kompakt Boyut)
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("x-sub")
-            .with_inner_size([640.0, 380.0])
-            .with_min_inner_size([520.0, 310.0])
+            .with_title("X-Sub")
+            .with_inner_size([640.0, 315.0])
+            .with_min_inner_size([560.0, 290.0])
             .with_resizable(true)
             .with_transparent(true),
         ..Default::default()
     };
 
     eframe::run_native(
-        "x-sub",
+        "X-Sub",
         native_options,
         Box::new(|cc| Ok(Box::new(XSubApp::new(cc)))),
     )

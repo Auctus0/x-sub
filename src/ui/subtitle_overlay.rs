@@ -1,20 +1,9 @@
-use crate::config::{AppConfig, SubtitleRoi};
-use crate::theme::COLOR_TEXT_MUTED;
-use egui::{Color32, CornerRadius, Margin, Stroke, Ui, ViewportCommand};
+use crate::config::AppConfig;
+use egui::{Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, ViewportCommand};
 
 pub struct SubtitleOverlay;
 
 impl SubtitleOverlay {
-    fn sync_overlay_to_roi(config: &mut AppConfig, ppp: f32) {
-        let scale = ppp.max(1.0);
-        config.roi = SubtitleRoi {
-            x: (config.overlay.window_x.max(0.0) * scale).round() as u32,
-            y: (config.overlay.window_y.max(0.0) * scale).round() as u32,
-            width: (config.overlay.window_w.max(60.0) * scale).round() as u32,
-            height: (config.overlay.window_h.max(30.0) * scale).round() as u32,
-        };
-    }
-
     pub fn render(
         ui: &mut Ui,
         ctx: &egui::Context,
@@ -22,39 +11,41 @@ impl SubtitleOverlay {
         current_subtitle: &str,
     ) {
         let mut should_save = false;
-        let ppp = ctx.pixels_per_point().max(1.0);
 
-        // Pencere metin uzerinden suruklendiginde veya fare tekerlegiyle boyutlandirildiginda
-        // hem overlay hem de OCR okuma bolgesini (config.roi) her zaman anlik senkronize et!
+        // Secili ROI alani degistiginde overlay penceresini de ayni alan uzerinde tut
         if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
-            if (config.overlay.window_x - r.min.x).abs() > 0.5
-                || (config.overlay.window_y - r.min.y).abs() > 0.5
+            if (r.min.x - config.overlay.window_x).abs() > 2.0
+                || (r.min.y - config.overlay.window_y).abs() > 2.0
             {
-                config.overlay.window_x = r.min.x.max(0.0);
-                config.overlay.window_y = r.min.y.max(0.0);
-                Self::sync_overlay_to_roi(config, ppp);
-                should_save = true;
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(
+                    config.overlay.window_x,
+                    config.overlay.window_y,
+                )));
             }
-        }
-
-        let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
-        if scroll_y.abs() > 0.1 {
-            let shift_held = ctx.input(|i| i.modifiers.shift);
-            if shift_held {
-                config.overlay.font_size =
-                    (config.overlay.font_size + scroll_y * 0.1).clamp(12.0, 64.0);
-            } else {
-                config.overlay.window_w =
-                    (config.overlay.window_w + scroll_y * 1.5).clamp(200.0, 3840.0);
-                config.overlay.window_h =
-                    (config.overlay.window_h + scroll_y * 0.6).clamp(50.0, 1080.0);
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::Vec2::new(
+            if (r.width() - config.overlay.window_w).abs() > 2.0
+                || (r.height() - config.overlay.window_h).abs() > 2.0
+            {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(
                     config.overlay.window_w,
                     config.overlay.window_h,
                 )));
-                Self::sync_overlay_to_roi(config, ppp);
             }
+        }
+
+        // Fare tekerlegi ile yazi boyutunu hizlica buyutup kucultme
+        let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+        if scroll_y.abs() > 0.1 {
+            config.overlay.font_size =
+                (config.overlay.font_size + scroll_y * 0.1).clamp(12.0, 64.0);
             should_save = true;
+        }
+
+        // Eger altyazi bos ise ekranda hicbir sey cizme (%100 saydam/gorunmez)
+        if current_subtitle.trim().is_empty() {
+            if should_save {
+                let _ = config.save();
+            }
+            return;
         }
 
         let bg_alpha = (config.overlay.bg_opacity.clamp(0.0, 1.0) * 255.0) as u8;
@@ -71,131 +62,124 @@ impl SubtitleOverlay {
             config.overlay.text_color_rgb[2],
         );
 
-        let is_empty = current_subtitle.trim().is_empty();
-
-        // Eger altyazi bos ise ve kilitli oyun modundaysak ekranda hicbir sey cizme (%100 saydam/gorunmez)
-        if is_empty && config.overlay.is_locked {
-            return;
-        }
-
-        // Sinematik Altyazi Kutusu (Arka plan %0 seffafsa hicbir dikdortgen/cerceve doldurma!)
-        let effective_fill = if bg_alpha == 0 {
-            Color32::TRANSPARENT
-        } else {
-            bg_color
-        };
-
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
             .show_inside(ui, |ui| {
-                // Hicbir cerceve (Stroke::NONE) veya ust bar cizmeden dogrudan metni goster
-                let frame_resp = egui::Frame::NONE
-                    .fill(effective_fill)
-                    .corner_radius(CornerRadius::same(6))
-                    .stroke(Stroke::NONE)
-                    .inner_margin(Margin::symmetric(8, 6))
-                    .show(ui, |ui| {
-                        ui.vertical_centered(|ui| {
-                            if is_empty {
-                                let dragged = Self::draw_clean_subtitle_text(
-                                    ui,
-                                    "Altyazi Alani (Metinden tutup surukleyin, tekerlekle boyutlandirin)",
-                                    config.overlay.font_size,
-                                    COLOR_TEXT_MUTED,
-                                    bg_alpha,
-                                );
-                                if dragged {
-                                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                                }
-                            } else {
-                                let dragged = Self::draw_clean_subtitle_text(
-                                    ui,
-                                    current_subtitle,
-                                    config.overlay.font_size,
-                                    text_color,
-                                    bg_alpha,
-                                );
-                                if dragged {
-                                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                                }
-                            }
-                        });
-                    });
+                let full_rect = ui.max_rect();
+                let area_rect = full_rect.shrink2(egui::vec2(10.0, 6.0));
 
-                // Metin veya kutu uzerinden her zaman dogrudan tutup surukleme imkani
-                let drag_area = ui.interact(
-                    frame_resp.response.rect,
-                    egui::Id::new("subtitle_box_drag"),
-                    egui::Sense::click_and_drag(),
+                let font_id = egui::FontId::new(
+                    config.overlay.font_size.round(),
+                    egui::FontFamily::Name("subtitle_bold".into()),
                 );
-                if drag_area.hovered() || drag_area.dragged() {
+                let max_width = area_rect.width().max(120.0);
+
+                let galley = ui.painter().layout(
+                    current_subtitle.to_string(),
+                    font_id,
+                    Color32::WHITE,
+                    max_width,
+                );
+                let text_size = galley.size();
+
+                let free_w = (area_rect.width() - text_size.x).max(0.0);
+                let free_h = (area_rect.height() - text_size.y).max(0.0);
+
+                let align_x = config.overlay.text_align_x.clamp(0.0, 1.0);
+                let align_y = config.overlay.text_align_y.clamp(0.0, 1.0);
+
+                let pos = egui::pos2(
+                    (area_rect.min.x + free_w * align_x).round(),
+                    (area_rect.min.y + free_h * align_y).round(),
+                );
+                let text_rect = Rect::from_min_size(pos, text_size);
+                let hit_rect = text_rect.expand2(egui::vec2(14.0, 8.0));
+
+                // Metni secili alan icinde fareyle istedigimiz yere surukleyip konumlandirma
+                let drag_resp = ui.interact(
+                    hit_rect,
+                    egui::Id::new("subtitle_text_pos_drag"),
+                    Sense::click_and_drag(),
+                );
+
+                if drag_resp.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::Grab);
                 }
-                if drag_area.drag_started() {
-                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+
+                if drag_resp.dragged() {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    let delta = drag_resp.drag_delta();
+                    if delta.x.abs() > 0.0 || delta.y.abs() > 0.0 {
+                        let new_rel_x = (pos.x - area_rect.min.x + delta.x).clamp(0.0, free_w);
+                        let new_rel_y = (pos.y - area_rect.min.y + delta.y).clamp(0.0, free_h);
+                        config.overlay.text_align_x = if free_w > 1.0 {
+                            (new_rel_x / free_w).clamp(0.0, 1.0)
+                        } else {
+                            0.5
+                        };
+                        config.overlay.text_align_y = if free_h > 1.0 {
+                            (new_rel_y / free_h).clamp(0.0, 1.0)
+                        } else {
+                            0.5
+                        };
+                        should_save = true;
+                    }
                 }
+
+                if drag_resp.drag_stopped() {
+                    should_save = true;
+                }
+
+                let painter = ui.painter();
+
+                // Sadece metni fareyle suruklerken secili alanin sinirlarini ince bir kilavuz cizgiyle goster
+                if drag_resp.dragged() {
+                    painter.rect_stroke(
+                        full_rect.shrink(1.0),
+                        CornerRadius::same(4),
+                        Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(0, 152, 255, 160)),
+                        StrokeKind::Inside,
+                    );
+                }
+
+                // Arka plan opakligi > 0 ise metnin konumlandirildigi yerde arka plan kutusu ciz
+                if bg_alpha > 0 {
+                    if bg_alpha < 50 {
+                        for row in &galley.rows {
+                            if row.rect.width() > 1.0 {
+                                let row_screen_rect = row
+                                    .rect
+                                    .translate(pos.to_vec2())
+                                    .expand2(egui::vec2(10.0, 3.0));
+                                painter.rect_filled(
+                                    row_screen_rect,
+                                    CornerRadius::same(5),
+                                    Color32::from_black_alpha(bg_alpha * 3),
+                                );
+                            }
+                        }
+                    } else {
+                        painter.rect_filled(
+                            text_rect.expand2(egui::vec2(12.0, 6.0)),
+                            CornerRadius::same(6),
+                            bg_color,
+                        );
+                    }
+                }
+
+                // 1. Tek katmanli net alt golge (ust uste binip fontu kalinlastirmaz / bozmaz)
+                painter.galley(
+                    pos + egui::vec2(1.0, 1.0),
+                    galley.clone(),
+                    Color32::from_rgba_premultiplied(0, 0, 0, 255),
+                );
+
+                // 2. Ustte ana parlak metin (tek gecis, puruzsuz anti-aliasing)
+                painter.galley(pos, galley, text_color);
             });
 
         if should_save {
             let _ = config.save();
         }
-    }
-
-    /// Seffaf (%0) katman uzerinde hicbir cerceve olmadan temiz metin cizer
-    /// ve metnin dogrudan fareyle tutulup suruklenmesini saglar.
-    fn draw_clean_subtitle_text(
-        ui: &mut Ui,
-        text: &str,
-        font_size: f32,
-        text_color: Color32,
-        bg_alpha: u8,
-    ) -> bool {
-        let font_id = egui::FontId::new(
-            font_size.round(),
-            egui::FontFamily::Name("subtitle_bold".into()),
-        );
-        let max_width = ui.available_width().max(120.0);
-
-        let galley = ui
-            .painter()
-            .layout(text.to_string(), font_id, Color32::WHITE, max_width);
-        let (rect, resp) = ui.allocate_exact_size(galley.size(), egui::Sense::click_and_drag());
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-        }
-        let painter = ui.painter();
-
-        // Tam sayi piksel koordinati (keskin ve bozulmasiz glif kenarlari icin)
-        let pos = egui::pos2(rect.min.x.round(), rect.min.y.round());
-
-        // Sadece eger kullanici cok dusuk bir opaklik (%1 - %20 arasi) sectiyse satir bazli kapsul ciz,
-        // %0 (Tam Seffaf) sectiginde ise HICBIR siyah/gri kutu cizme!
-        if bg_alpha > 0 && bg_alpha < 50 {
-            for row in &galley.rows {
-                if row.rect.width() > 1.0 {
-                    let row_screen_rect = row
-                        .rect
-                        .translate(pos.to_vec2())
-                        .expand2(egui::vec2(10.0, 3.0));
-                    painter.rect_filled(
-                        row_screen_rect,
-                        CornerRadius::same(5),
-                        Color32::from_black_alpha(bg_alpha * 3),
-                    );
-                }
-            }
-        }
-
-        // 1. Tek katmanli net alt golge (ust uste binip fontu kalinlastirmaz / bozmaz)
-        painter.galley(
-            pos + egui::vec2(1.0, 1.0),
-            galley.clone(),
-            Color32::from_rgba_premultiplied(0, 0, 0, 255),
-        );
-
-        // 2. Ustte ana parlak metin (tek gecis, puruzsuz anti-aliasing)
-        painter.galley(pos, galley, text_color);
-
-        resp.drag_started()
     }
 }
