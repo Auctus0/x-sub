@@ -8,6 +8,7 @@ use egui::{RichText, Ui};
 pub struct KeyManagerView {
     pub show_raw_keys: [bool; MAX_DEEPL_KEYS],
     pub test_result_message: Option<(usize, Result<String, String>)>,
+    pub last_save_error: Option<String>,
 }
 
 impl Default for KeyManagerView {
@@ -15,6 +16,7 @@ impl Default for KeyManagerView {
         Self {
             show_raw_keys: [false; MAX_DEEPL_KEYS],
             test_result_message: None,
+            last_save_error: None,
         }
     }
 }
@@ -27,8 +29,14 @@ impl KeyManagerView {
         test_trigger: &mut Option<(usize, String)>,
     ) {
         win32_groupbox(ui, "DeepL Anahtarları (10)", |ui| {
+            let extra_h = if self.test_result_message.is_some() || self.last_save_error.is_some() {
+                24.0
+            } else {
+                4.0
+            };
+            let scroll_h = (ui.available_height() - extra_h).max(120.0);
             egui::ScrollArea::vertical()
-                .max_height(185.0)
+                .max_height(scroll_h)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let mut should_save = false;
@@ -37,45 +45,63 @@ impl KeyManagerView {
                         let key_entry = &mut config.deepl_keys[i];
 
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.spacing_mut().button_padding = egui::vec2(4.0, 3.0);
+
                             let slot_color = if is_active {
                                 COLOR_STATUS_OK
                             } else {
                                 COLOR_TEXT_MUTED
                             };
                             ui.add_sized(
-                                [24.0, 21.0],
+                                [20.0, 21.0],
                                 egui::Label::new(
                                     RichText::new(format!("#{}", i + 1)).color(slot_color),
                                 ),
                             );
 
-                            if ui
-                                .add_sized(
-                                    [62.0, 21.0],
-                                    egui::TextEdit::singleline(&mut key_entry.label)
-                                        .hint_text(format!("Slot {}", i + 1)),
-                                )
-                                .changed()
-                            {
+                            let label_resp = ui.add_sized(
+                                [44.0, 21.0],
+                                egui::TextEdit::singleline(&mut key_entry.label)
+                                    .hint_text(format!("Slot {}", i + 1)),
+                            );
+                            if label_resp.lost_focus() {
                                 should_save = true;
                             }
 
-                            let show_raw = self.show_raw_keys[i];
-                            if ui
-                                .add_sized(
-                                    [130.0, 21.0],
-                                    egui::TextEdit::singleline(&mut key_entry.key)
-                                        .password(!show_raw)
-                                        .hint_text("API Anahtarı"),
-                                )
-                                .changed()
-                            {
+                            // Sabit sutunlar: 20 + 44 + 44 + 44 + 32 + 24 + (6 * 4 = 24) = 232px
+                            let key_w = (ui.available_width() - 236.0).max(36.0);
+                            let show_raw = self.show_raw_keys.get(i).copied().unwrap_or(false);
+                            let key_resp = ui.add_sized(
+                                [key_w, 21.0],
+                                egui::TextEdit::singleline(&mut key_entry.key)
+                                    .password(!show_raw)
+                                    .hint_text("API Anahtarı"),
+                            );
+                            if key_resp.changed() {
+                                key_entry.status = KeyStatus::Untested;
+                                key_entry.characters_used = 0;
+                                if self
+                                    .test_result_message
+                                    .as_ref()
+                                    .is_some_and(|(idx, _)| *idx == i)
+                                {
+                                    self.test_result_message = None;
+                                }
+                            }
+                            if key_resp.lost_focus() {
+                                let trimmed = key_entry.key.trim().to_string();
+                                if trimmed != key_entry.key {
+                                    key_entry.key = trimmed;
+                                }
                                 should_save = true;
                             }
 
                             let toggle_lbl = if show_raw { "Gizle" } else { "Göster" };
-                            if ui.button(toggle_lbl).clicked() {
-                                self.show_raw_keys[i] = !self.show_raw_keys[i];
+                            if ui.add_sized([44.0, 21.0], egui::Button::new(toggle_lbl)).clicked() {
+                                if let Some(flag) = self.show_raw_keys.get_mut(i) {
+                                    *flag = !*flag;
+                                }
                             }
 
                             let (status_text, status_color) = match key_entry.status {
@@ -93,29 +119,50 @@ impl KeyManagerView {
                                 }
                             };
                             ui.add_sized(
-                                [48.0, 21.0],
+                                [44.0, 21.0],
                                 egui::Label::new(RichText::new(status_text).color(status_color)),
                             );
 
                             let is_empty = key_entry.key.trim().is_empty();
-                            if ui.add_enabled(!is_empty, egui::Button::new("Test")).clicked() {
-                                *test_trigger = Some((i, key_entry.key.clone()));
+                            if ui
+                                .add_enabled_ui(!is_empty, |ui| {
+                                    ui.add_sized([32.0, 21.0], egui::Button::new("Test"))
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                *test_trigger = Some((i, key_entry.key.trim().to_string()));
                             }
-                            if ui.add_enabled(!is_empty, egui::Button::new("Sil")).clicked() {
+                            if ui
+                                .add_enabled_ui(!is_empty, |ui| {
+                                    ui.add_sized([24.0, 21.0], egui::Button::new("Sil"))
+                                })
+                                .inner
+                                .clicked()
+                            {
                                 key_entry.key.clear();
                                 key_entry.status = KeyStatus::Untested;
                                 key_entry.characters_used = 0;
+                                if let Some(flag) = self.show_raw_keys.get_mut(i) {
+                                    *flag = false;
+                                }
+                                if self
+                                    .test_result_message
+                                    .as_ref()
+                                    .is_some_and(|(idx, _)| *idx == i)
+                                {
+                                    self.test_result_message = None;
+                                }
                                 should_save = true;
                             }
                         });
                     }
                     if should_save {
-                        let _ = config.save();
+                        self.last_save_error = config.save().err();
                     }
                 });
 
             if let Some((slot_idx, res)) = &self.test_result_message {
-                ui.add_space(2.0);
                 match res {
                     Ok(msg) => {
                         ui.label(
@@ -130,6 +177,12 @@ impl KeyManagerView {
                         );
                     }
                 }
+            }
+            if let Some(save_err) = &self.last_save_error {
+                ui.label(
+                    RichText::new(format!("Ayar kaydedilemedi: {}", save_err))
+                        .color(COLOR_STATUS_ERR),
+                );
             }
         });
     }

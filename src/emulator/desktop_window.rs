@@ -2,6 +2,7 @@ use crate::emulator::scenes::{get_standard_game_scenes, GameScene, GameScreenRen
 use image::RgbaImage;
 use std::mem;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -15,6 +16,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 static CURRENT_SCENE_INDEX: AtomicUsize = AtomicUsize::new(0);
+static CACHED_RENDERER: OnceLock<GameScreenRenderer> = OnceLock::new();
+
+fn shared_renderer() -> &'static GameScreenRenderer {
+    CACHED_RENDERER.get_or_init(GameScreenRenderer::new)
+}
 
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
@@ -28,16 +34,25 @@ unsafe extern "system" fn window_proc(
             let hdc = BeginPaint(hwnd, &mut ps);
 
             let mut rect = RECT::default();
-            let _ = GetClientRect(hwnd, &mut rect);
-            let width = (rect.right - rect.left).max(800) as u32;
-            let height = (rect.bottom - rect.top).max(450) as u32;
+            if GetClientRect(hwnd, &mut rect).is_err() {
+                let _ = EndPaint(hwnd, &ps);
+                return LRESULT(0);
+            }
+            let raw_w = rect.right - rect.left;
+            let raw_h = rect.bottom - rect.top;
+            if raw_w <= 0 || raw_h <= 0 {
+                let _ = EndPaint(hwnd, &ps);
+                return LRESULT(0);
+            }
+            let width = raw_w as u32;
+            let height = raw_h as u32;
 
             let scenes = get_standard_game_scenes();
             let idx = CURRENT_SCENE_INDEX.load(Ordering::Relaxed) % scenes.len();
             let scene = &scenes[idx];
 
-            let renderer = GameScreenRenderer::new();
-            let frame = render_game_frame(&renderer, scene, width, height);
+            let renderer = shared_renderer();
+            let frame = render_game_frame(renderer, scene, width, height);
 
             let mut bgra_pixels = vec![0u8; (width * height * 4) as usize];
             #[allow(clippy::chunks_exact_to_as_chunks)]
@@ -141,46 +156,54 @@ fn render_game_frame(
     }
 
     // Altyazi kutusu (pencerenin alt kisminda)
-    let sub_h = 110u32;
+    let sub_h = 110u32.min(height.saturating_sub(20));
     let sub_y = height.saturating_sub(sub_h + 30);
-    let sub_pad_x = 40u32;
+    let sub_pad_x = 40u32.min(width / 4);
     let sub_w = width.saturating_sub(sub_pad_x * 2);
 
-    for x in sub_pad_x..(sub_pad_x + sub_w) {
-        for y in sub_y..(sub_y + sub_h) {
-            img.put_pixel(x, y, image::Rgba([14, 14, 18, 255]));
-        }
-    }
-
-    // Altyazi kutusu cercevesi
-    for x in sub_pad_x..(sub_pad_x + sub_w) {
-        img.put_pixel(x, sub_y, image::Rgba([50, 50, 56, 255]));
-        img.put_pixel(x, sub_y + sub_h - 1, image::Rgba([50, 50, 56, 255]));
-    }
-    for y in sub_y..(sub_y + sub_h) {
-        img.put_pixel(sub_pad_x, y, image::Rgba([50, 50, 56, 255]));
-        img.put_pixel(sub_pad_x + sub_w - 1, y, image::Rgba([50, 50, 56, 255]));
-    }
-
-    // Altyazi metnini ciz
-    let sub_snippet = renderer.render_scene(scene);
-    // snippet 1200x180 -> icindeki yaziyi sub_y bolgesine bindir
-    let snippet_w = sub_snippet.width().min(sub_w);
-    let snippet_h = sub_snippet.height().min(sub_h);
-    let offset_x = sub_pad_x + (sub_w.saturating_sub(snippet_w)) / 2;
-    let offset_y = sub_y + (sub_h.saturating_sub(snippet_h)) / 2;
-
-    for sx in 0..snippet_w {
-        for sy in 0..snippet_h {
-            let p = sub_snippet.get_pixel(sx, sy);
-            // Eger siyah arka plan degilse veya parlak metinse aktar
-            if p[0] > 20 || p[1] > 20 || p[2] > 20 {
-                let dx = offset_x + sx;
-                let dy = offset_y + sy;
-                if dx < width && dy < height {
-                    img.put_pixel(dx, dy, *p);
-                }
+    if sub_w > 2 && sub_h > 2 && sub_pad_x + sub_w <= width && sub_y + sub_h <= height {
+        for x in sub_pad_x..(sub_pad_x + sub_w) {
+            for y in sub_y..(sub_y + sub_h) {
+                img.put_pixel(x, y, image::Rgba([14, 14, 18, 255]));
             }
+        }
+
+        // Altyazi kutusu cercevesi
+        for x in sub_pad_x..(sub_pad_x + sub_w) {
+            img.put_pixel(x, sub_y, image::Rgba([50, 50, 56, 255]));
+            img.put_pixel(x, sub_y + sub_h - 1, image::Rgba([50, 50, 56, 255]));
+        }
+        for y in sub_y..(sub_y + sub_h) {
+            img.put_pixel(sub_pad_x, y, image::Rgba([50, 50, 56, 255]));
+            img.put_pixel(sub_pad_x + sub_w - 1, y, image::Rgba([50, 50, 56, 255]));
+        }
+
+        // Altyazi metnini dogrudan kutu icine, golgesiyle ve tasmadan ciz
+        if let Some(font) = renderer.font() {
+            let inner_pad = 24i32;
+            let text_x = sub_pad_x as i32 + inner_pad;
+            let max_w = (sub_w as f32 - (inner_pad * 2) as f32).max(40.0);
+            let font_size = renderer.fit_font_size(font, scene.english_dialog, 30.0, 14.0, max_w);
+            let text_y = (sub_y + sub_h / 2) as i32 + (font_size * 0.32) as i32;
+
+            renderer.draw_text(
+                &mut img,
+                font,
+                scene.english_dialog,
+                font_size,
+                text_x + 2,
+                text_y + 2,
+                image::Rgba([0, 0, 0, 255]),
+            );
+            renderer.draw_text(
+                &mut img,
+                font,
+                scene.english_dialog,
+                font_size,
+                text_x,
+                text_y,
+                scene.text_color,
+            );
         }
     }
 
@@ -202,7 +225,10 @@ pub fn run_game_simulator_standalone() -> eframe::Result {
             ..Default::default()
         };
 
-        let _ = RegisterClassW(&wc);
+        if RegisterClassW(&wc) == 0 {
+            eprintln!("[HATA] Win32 pencere sinifi kaydedilemedi (RegisterClassW == 0)");
+            return Ok(());
+        }
 
         let window_title = w!("PS5 Oyun Ekrani Simulatoru");
         let hwnd = match CreateWindowExW(
@@ -229,7 +255,15 @@ pub fn run_game_simulator_standalone() -> eframe::Result {
         let _ = ShowWindow(hwnd, SW_SHOW);
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).into() {
+        loop {
+            let ret = GetMessageW(&mut msg, HWND::default(), 0, 0);
+            if ret.0 == -1 {
+                eprintln!("[HATA] GetMessageW dongusunde hata olustu");
+                break;
+            }
+            if ret.0 == 0 {
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

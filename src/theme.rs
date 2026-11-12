@@ -3,14 +3,17 @@ use egui::{Color32, CornerRadius, FontFamily, FontId, Rect, Shape, Stroke, Strok
 /// Sistemdeki Segoe UI Semibold (seguisb.ttf) fontunu birincil arayuz fontu olarak yukler.
 /// Tum etiketler, butonlar, acilir menuler ve altyazi katmani 13px Tok (Semibold) gorunume kavusur.
 pub fn configure_turkish_fonts(ctx: &egui::Context) {
-    let semibold_bytes = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf")
-        .or_else(|_| std::fs::read(r"C:\Windows\Fonts\segoeuib.ttf"))
-        .or_else(|_| std::fs::read(r"C:\Windows\Fonts\segoeui.ttf"))
-        .or_else(|_| std::fs::read(r"C:\Windows\Fonts\arial.ttf"));
+    let fonts_dir = std::env::var_os("WINDIR")
+        .map(|w| std::path::PathBuf::from(w).join("Fonts"))
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows\Fonts"));
+
+    let semibold_bytes = ["seguisb.ttf", "segoeuib.ttf", "segoeui.ttf", "arial.ttf"]
+        .iter()
+        .find_map(|name| std::fs::read(fonts_dir.join(name)).ok());
 
     let mut fonts = egui::FontDefinitions::default();
 
-    if let Ok(bytes) = semibold_bytes {
+    if let Some(bytes) = semibold_bytes {
         let font_data = std::sync::Arc::new(egui::FontData::from_owned(bytes));
         fonts
             .font_data
@@ -22,13 +25,20 @@ pub fn configure_turkish_fonts(ctx: &egui::Context) {
         if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
             family.insert(0, "segoe_ui_semibold".to_owned());
         }
-        if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
-            family.insert(0, "segoe_ui_semibold".to_owned());
-        }
         fonts.families.insert(
             FontFamily::Name("subtitle_bold".into()),
             vec!["subtitle_bold_tr".to_owned()],
         );
+    } else {
+        // Fallback: Windows fontlari okunamazsa subtitle_bold ailesini varsayilan Proportional ile kaydet
+        let fallback = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .cloned()
+            .unwrap_or_default();
+        fonts
+            .families
+            .insert(FontFamily::Name("subtitle_bold".into()), fallback);
     }
 
     ctx.set_fonts(fonts);
@@ -88,7 +98,9 @@ pub fn apply_minimal_dark_theme(ctx: &egui::Context) {
     let font_13 = FontId::new(13.0, FontFamily::Proportional);
     style.text_styles.insert(TextStyle::Body, font_13.clone());
     style.text_styles.insert(TextStyle::Button, font_13.clone());
-    style.text_styles.insert(TextStyle::Monospace, font_13.clone());
+    style
+        .text_styles
+        .insert(TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace));
     style.text_styles.insert(TextStyle::Small, font_13.clone());
     style.text_styles.insert(TextStyle::Heading, font_13);
 

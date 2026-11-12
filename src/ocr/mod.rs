@@ -8,5 +8,7 @@ pub use algorithms::{
     isolate_subtitle_for_ocr,
 };
 pub use anti_garbage::AntiGarbageFilter;
-pub use preprocessor::{calculate_image_diff, clean_ocr_text, sanitize_turkish_translation};
+pub use preprocessor::{
+    calculate_image_diff, clean_ocr_text, clean_ocr_text_for_lang, sanitize_turkish_translation,
+};
 pub use win_media_ocr::WinMediaOcr;

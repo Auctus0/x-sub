@@ -1,17 +1,18 @@
 use crate::capture::{MonitorInfo, ScreenCapture, WindowInfo};
 use crate::config::{AppConfig, KeyStatus};
 use crate::ocr::{
-    calculate_image_diff, calculate_text_similarity, clean_ocr_text, compute_dhash,
+    calculate_image_diff, calculate_text_similarity, clean_ocr_text_for_lang, compute_dhash,
     hamming_distance, isolate_subtitle_for_ocr, AntiGarbageFilter, WinMediaOcr,
 };
 use crate::theme::apply_minimal_dark_theme;
 use crate::translation::TranslationPool;
 use crate::ui::{ControlWindow, DashboardState, RoiSelectorView, SubtitleOverlay};
-use crossbeam_channel::{unbounded, Receiver, Sender};
+use crossbeam_channel::{unbounded, Receiver, RecvError, Sender, TryRecvError};
 use eframe::egui;
 use image::RgbaImage;
-use std::sync::Arc;
-use std::thread;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub enum WorkerCommand {
@@ -19,6 +20,7 @@ pub enum WorkerCommand {
     SetRunning(bool),
     ClearSubtitle,
     TestKey(usize, String),
+    Shutdown,
 }
 
 pub enum WorkerEvent {
@@ -36,8 +38,10 @@ pub enum WorkerEvent {
     },
     TestResult {
         slot: usize,
+        key: String,
         result: Result<String, String>,
     },
+    ErrorStatus(Option<String>),
 }
 
 pub struct XSubApp {
@@ -52,13 +56,23 @@ pub struct XSubApp {
     last_engine_used: String,
     ocr_latency_ms: u64,
     trans_latency_ms: u64,
+    last_error: Option<String>,
 
     monitors: Vec<MonitorInfo>,
     windows: Vec<WindowInfo>,
-    last_window_refresh: Instant,
 
     cmd_sender: Sender<WorkerCommand>,
     event_receiver: Receiver<WorkerEvent>,
+    worker_handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for XSubApp {
+    fn drop(&mut self) {
+        let _ = self.cmd_sender.send(WorkerCommand::Shutdown);
+        if let Some(handle) = self.worker_handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl XSubApp {
@@ -76,7 +90,7 @@ impl XSubApp {
 
         // Arka plan isci is parcacigini (Worker Thread) baslat
         let worker_config = config.clone();
-        thread::spawn(move || {
+        let worker_handle = thread::spawn(move || {
             run_worker_thread(worker_config, cmd_rx, evt_tx);
         });
 
@@ -92,13 +106,21 @@ impl XSubApp {
             last_engine_used: String::new(),
             ocr_latency_ms: 0,
             trans_latency_ms: 0,
+            last_error: None,
 
             monitors,
             windows,
-            last_window_refresh: Instant::now(),
 
             cmd_sender: cmd_tx,
             event_receiver: evt_rx,
+            worker_handle: Some(worker_handle),
+        }
+    }
+
+    fn send_cmd(&mut self, cmd: WorkerCommand) {
+        if self.cmd_sender.send(cmd).is_err() {
+            self.is_running = false;
+            self.last_error = Some("Arka plan is parcacigi beklenmedik sekilde sonlandi.".to_string());
         }
     }
 }
@@ -111,6 +133,7 @@ impl eframe::App for XSubApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // 1. Arka plandan gelen olaylari tuket
         let mut subtitle_updated = false;
+        let mut force_worker_sync = false;
         while let Ok(evt) = self.event_receiver.try_recv() {
             match evt {
                 WorkerEvent::SubtitleUpdate {
@@ -133,25 +156,56 @@ impl eframe::App for XSubApp {
                     subtitle_updated = true;
                 }
                 WorkerEvent::KeyStatusesUpdated { keys, active_index } => {
+                    let mut changed = self.config.active_key_index != active_index;
                     self.config.active_key_index = active_index;
                     for (slot, status, chars) in keys {
                         if slot < self.config.deepl_keys.len() {
-                            self.config.deepl_keys[slot].status = status;
-                            self.config.deepl_keys[slot].characters_used = chars;
+                            let entry = &mut self.config.deepl_keys[slot];
+                            if entry.status != status || entry.characters_used != chars {
+                                entry.status = status;
+                                entry.characters_used = chars;
+                                changed = true;
+                            }
                         }
                     }
-                    let _ = self.config.save();
+                    if changed {
+                        let _ = self.config.save();
+                    }
                 }
-                WorkerEvent::TestResult { slot, result } => {
+                WorkerEvent::TestResult { slot, key, result } => {
+                    if slot < self.config.deepl_keys.len()
+                        && self.config.deepl_keys[slot].key.trim() == key.trim()
+                    {
+                        let new_status = match &result {
+                            Ok(_) => {
+                                if self.config.active_key_index == slot {
+                                    KeyStatus::Active
+                                } else {
+                                    KeyStatus::Ready
+                                }
+                            }
+                            Err(msg) => {
+                                if msg.contains("403") || msg.contains("Gecersiz") {
+                                    KeyStatus::InvalidAuth
+                                } else if msg.contains("456") || msg.contains("Kota") {
+                                    KeyStatus::QuotaExceeded
+                                } else {
+                                    KeyStatus::NetworkError
+                                }
+                            }
+                        };
+                        if self.config.deepl_keys[slot].status != new_status {
+                            self.config.deepl_keys[slot].status = new_status;
+                            let _ = self.config.save();
+                            force_worker_sync = true;
+                        }
+                    }
                     self.control_window.key_manager_view.test_result_message = Some((slot, result));
                 }
+                WorkerEvent::ErrorStatus(err) => {
+                    self.last_error = err;
+                }
             }
-        }
-
-        // Pencereleri 3 saniyede bir otomatik yenile
-        if self.last_window_refresh.elapsed() > Duration::from_secs(3) {
-            self.windows = ScreenCapture::list_windows();
-            self.last_window_refresh = Instant::now();
         }
 
         let mut toggle_running = false;
@@ -159,13 +213,23 @@ impl eframe::App for XSubApp {
         let mut clear_subtitle = false;
         let mut test_trigger: Option<(usize, String)> = None;
         let prev_engine = self.config.preferred_engine;
+        let prev_fallback = self.config.fallback_to_google;
+        let prev_source_lang = self.config.source_lang.clone();
+        let prev_target_lang = self.config.target_lang.clone();
         let prev_monitor = self.config.target_monitor_index;
         let prev_window = self.config.target_window_title.clone();
         let prev_auto_clear = self.config.auto_clear_subtitles;
         let prev_clear_delay = self.config.clear_delay_ms;
         let prev_max_hold = self.config.max_hold_timeout_secs;
         let prev_interval = self.config.capture_interval_ms;
-        let prev_keys: Vec<String> = self.config.deepl_keys.iter().map(|k| k.key.clone()).collect();
+        let prev_diff_threshold = self.config.pixel_diff_threshold;
+        let prev_active_key = self.config.active_key_index;
+        let prev_keys: Vec<(String, String, KeyStatus, usize)> = self
+            .config
+            .deepl_keys
+            .iter()
+            .map(|k| (k.key.clone(), k.label.clone(), k.status.clone(), k.characters_used))
+            .collect();
         let prev_roi = (
             self.config.roi.x,
             self.config.roi.y,
@@ -174,55 +238,62 @@ impl eframe::App for XSubApp {
         );
 
         // 2. Ana Kontrol Penceresi Arayuzu
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let state = DashboardState {
-                is_running: self.is_running,
-                original_text: &self.original_text,
-                translated_text: &self.translated_text,
-                last_engine_used: &self.last_engine_used,
-                ocr_latency_ms: self.ocr_latency_ms,
-                trans_latency_ms: self.trans_latency_ms,
-                monitors: &self.monitors,
-                windows: &self.windows,
-            };
+        let mut state = DashboardState {
+            is_running: self.is_running,
+            original_text: &self.original_text,
+            translated_text: &self.translated_text,
+            last_engine_used: &self.last_engine_used,
+            ocr_latency_ms: self.ocr_latency_ms,
+            trans_latency_ms: self.trans_latency_ms,
+            last_error: self.last_error.as_deref(),
+            monitors: &self.monitors,
+            windows: &mut self.windows,
+        };
 
-            self.control_window.render(
-                ui,
-                &mut self.config,
-                &state,
-                &mut toggle_running,
-                &mut open_roi_selector,
-                &mut test_trigger,
-                &mut clear_subtitle,
-            );
-        });
+        self.control_window.render(
+            ctx,
+            &mut self.config,
+            &mut state,
+            &mut toggle_running,
+            &mut open_roi_selector,
+            &mut test_trigger,
+            &mut clear_subtitle,
+        );
 
         // Buton etkilesimleri
         if clear_subtitle {
             self.original_text.clear();
             self.translated_text.clear();
-            let _ = self.cmd_sender.send(WorkerCommand::ClearSubtitle);
+            self.send_cmd(WorkerCommand::ClearSubtitle);
         }
 
-        // Buton etkilesimleri
         if toggle_running {
             self.is_running = !self.is_running;
-            let _ = self
-                .cmd_sender
-                .send(WorkerCommand::SetRunning(self.is_running));
-            let _ = self
-                .cmd_sender
-                .send(WorkerCommand::UpdateConfig(self.config.clone()));
+            if !self.is_running {
+                self.last_error = None;
+            }
+            self.send_cmd(WorkerCommand::SetRunning(self.is_running));
+            self.send_cmd(WorkerCommand::UpdateConfig(self.config.clone()));
         }
 
         if open_roi_selector {
-            let ppp = ctx.pixels_per_point().max(1.0);
-            self.roi_selector.open_with_config(&self.config, ppp);
+            self.monitors = ScreenCapture::list_monitors();
+            let target_mon = self
+                .monitors
+                .get(self.config.target_monitor_index)
+                .or_else(|| self.monitors.first())
+                .cloned();
+            self.roi_selector.set_target_monitor(target_mon.as_ref());
+            let mon_scale = target_mon
+                .as_ref()
+                .map(|m| m.scale_factor.max(1.0))
+                .unwrap_or_else(|| ctx.pixels_per_point().max(1.0));
+            self.roi_selector.open_with_config(&self.config, mon_scale);
             self.is_roi_selector_open = true;
         }
 
         if let Some((slot, key)) = test_trigger {
-            let _ = self.cmd_sender.send(WorkerCommand::TestKey(slot, key));
+            self.send_cmd(WorkerCommand::TestKey(slot, key));
         }
 
         // 3. Altyazi Overlay Penceresi (Secondary Viewport)
@@ -238,18 +309,19 @@ impl eframe::App for XSubApp {
                 .with_decorations(false)
                 .with_always_on_top();
 
-            // Ekranda hicbir metin yokken tiklamalari her zaman arkaya gecir;
-            // metin varken kullanici dogrudan metinden tutup surukleyebilsin!
-            if self.translated_text.trim().is_empty() {
+            // Kilitliyken her zaman tiklamalari arkaya gecir;
+            // kilitsiz + calisirken metin bossa yine oyuna gecir, durmusken konumlandirilabilsin.
+            if self.config.overlay.is_locked
+                || (self.is_running && self.translated_text.trim().is_empty())
+            {
                 overlay_builder = overlay_builder.with_mouse_passthrough(true);
             }
 
             let current_sub = self.translated_text.clone();
             ctx.show_viewport_immediate(overlay_id, overlay_builder, |ctx, _class| {
-                // Windows'ta bu pencerenin DWM cam seffafligini aktiflestir (siyah arka plani onler).
-                // Ekran paylasimi (Discord, OBS vb.) ve ekran goruntusu (SS) alirken altyazinin gorunmesi
-                // icin exclude_from_capture = false (WDA_NONE) kullanilir.
-                prepare_transparent_overlay_window("x-sub Altyazi Katmani", false);
+                // Windows'ta bu pencerenin DWM cam seffafligini aktiflestir (siyah arka plani onler)
+                // ve kendi ekran yakalamamizda gorunmemesi icin WDA_EXCLUDEFROMCAPTURE (true) uygula
+                prepare_transparent_overlay_window("x-sub Altyazi Katmani", true);
 
                 if subtitle_updated {
                     ctx.request_repaint();
@@ -263,25 +335,35 @@ impl eframe::App for XSubApp {
             });
         }
 
-        // 4. ROI Secici Penceresi (Transparent Overlay Viewport - Windows'ta siyah ekran olmamasi icin fullscreen yerine monitor boyutu kullanilir)
+        // 4. ROI Secici Penceresi (Secili monitorun konumu ve DPI olcegiyle acilir)
         if self.is_roi_selector_open {
             let roi_id = egui::ViewportId::from_hash_of("xsub_roi_selector");
-            let ppp = ctx.pixels_per_point().max(1.0);
-            let (mon_w, mon_h) = self
+            let target_mon = self
                 .monitors
                 .get(self.config.target_monitor_index)
                 .or_else(|| self.monitors.first())
+                .cloned();
+            self.roi_selector.set_target_monitor(target_mon.as_ref());
+
+            let mon_scale = target_mon
+                .as_ref()
+                .map(|m| m.scale_factor.max(1.0))
+                .unwrap_or_else(|| ctx.pixels_per_point().max(1.0));
+            let (mon_x, mon_y, mon_w, mon_h) = target_mon
+                .as_ref()
                 .map(|m| {
                     (
-                        (m.width as f32 / ppp).max(600.0),
-                        (m.height as f32 / ppp - 1.0).max(400.0),
+                        m.x as f32 / mon_scale,
+                        m.y as f32 / mon_scale,
+                        (m.width as f32 / mon_scale).max(600.0),
+                        (m.height as f32 / mon_scale).max(400.0),
                     )
                 })
-                .unwrap_or((1920.0 / ppp, 1079.0 / ppp));
+                .unwrap_or((0.0, 0.0, 1920.0 / mon_scale, 1080.0 / mon_scale));
 
             let roi_builder = egui::ViewportBuilder::default()
                 .with_title("x-sub Bolge Secici")
-                .with_position([0.0, 0.0])
+                .with_position([mon_x, mon_y])
                 .with_inner_size([mon_w, mon_h])
                 .with_transparent(true)
                 .with_decorations(false)
@@ -304,7 +386,7 @@ impl eframe::App for XSubApp {
             });
         }
 
-        // 5. Motor secimi, anahtarlar, ekran/pencere veya ROI bolgesi degistiyse (ROI secici icindeki degisiklikler dahil!)
+        // 5. Motor secimi, dil, anahtarlar, ekran/pencere veya ROI bolgesi degistiyse
         //    aninda diske kaydet ve arka plandaki isciye gonder.
         let curr_roi = (
             self.config.roi.x,
@@ -312,28 +394,41 @@ impl eframe::App for XSubApp {
             self.config.roi.width,
             self.config.roi.height,
         );
-        let curr_keys: Vec<String> = self.config.deepl_keys.iter().map(|k| k.key.clone()).collect();
-        if self.config.preferred_engine != prev_engine
+        let curr_keys: Vec<(String, String, KeyStatus, usize)> = self
+            .config
+            .deepl_keys
+            .iter()
+            .map(|k| (k.key.clone(), k.label.clone(), k.status.clone(), k.characters_used))
+            .collect();
+        let config_changed = self.config.preferred_engine != prev_engine
+            || self.config.fallback_to_google != prev_fallback
+            || self.config.source_lang != prev_source_lang
+            || self.config.target_lang != prev_target_lang
             || self.config.target_monitor_index != prev_monitor
             || self.config.target_window_title != prev_window
             || self.config.auto_clear_subtitles != prev_auto_clear
             || self.config.clear_delay_ms != prev_clear_delay
             || self.config.max_hold_timeout_secs != prev_max_hold
             || self.config.capture_interval_ms != prev_interval
+            || (self.config.pixel_diff_threshold - prev_diff_threshold).abs() > f32::EPSILON
+            || self.config.active_key_index != prev_active_key
             || curr_keys != prev_keys
-            || curr_roi != prev_roi
-        {
+            || curr_roi != prev_roi;
+
+        if config_changed {
             let _ = self.config.save();
-            let _ = self
-                .cmd_sender
-                .send(WorkerCommand::UpdateConfig(self.config.clone()));
+            self.send_cmd(WorkerCommand::UpdateConfig(self.config.clone()));
+        } else if force_worker_sync {
+            self.send_cmd(WorkerCommand::UpdateConfig(self.config.clone()));
         }
 
-        // Surekli akici guncelleme icin istek (Worker'dan gelen mesajlarin aninda islenmesi icin)
+        // Surekli akici guncelleme icin istek (bostayken dusuk uyanma sikligi)
         let repaint_ms = if self.is_running {
-            self.config.capture_interval_ms.min(80)
+            self.config.capture_interval_ms.clamp(30, 80)
+        } else if self.is_roi_selector_open || !self.config.overlay.is_locked {
+            100
         } else {
-            250
+            500
         };
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
     }
@@ -348,8 +443,8 @@ fn prepare_transparent_overlay_window(title: &str, exclude_from_capture: bool) {
     use std::collections::HashSet;
     use std::mem::size_of;
     use std::sync::Mutex;
-    use windows::core::HSTRING;
-    use windows::Win32::Foundation::BOOL;
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Foundation::{BOOL, HWND};
     use windows::Win32::Graphics::Dwm::{
         DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
         DWMWINDOWATTRIBUTE, DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND,
@@ -357,19 +452,36 @@ fn prepare_transparent_overlay_window(title: &str, exclude_from_capture: bool) {
     use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, HGDIOBJ};
     use windows::Win32::UI::Controls::MARGINS;
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
-        WDA_NONE,
+        FindWindowExW, GetWindowDisplayAffinity, GetWindowThreadProcessId, IsWindow,
+        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     };
 
     static INITIALIZED_HWNDS: Mutex<Option<HashSet<isize>>> = Mutex::new(None);
 
     unsafe {
         let htitle = HSTRING::from(title);
-        if let Ok(hwnd) = FindWindowW(None, &htitle) {
+        let current_pid = std::process::id();
+        let mut after = HWND::default();
+        let mut own_hwnd: Option<HWND> = None;
+
+        while let Ok(candidate) = FindWindowExW(HWND::default(), after, PCWSTR::null(), &htitle) {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(candidate, Some(&mut pid));
+            if pid == current_pid {
+                own_hwnd = Some(candidate);
+                break;
+            }
+            after = candidate;
+        }
+
+        if let Some(hwnd) = own_hwnd {
             if !hwnd.0.is_null() {
                 let key = hwnd.0 as isize;
-                let mut guard = INITIALIZED_HWNDS.lock().unwrap();
+                let mut guard = INITIALIZED_HWNDS
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let set = guard.get_or_insert_with(HashSet::new);
+                set.retain(|&h| IsWindow(HWND(h as *mut _)).as_bool());
 
                 if !set.contains(&key) {
                     // 0. Windows 11 DWM 1px pencere cercevesini (border) ve golgesini tamamen kapat
@@ -438,111 +550,279 @@ fn prepare_transparent_overlay_window(title: &str, exclude_from_capture: bool) {
     }
 }
 
-/// Arka planda calisan asenkron / senkron isci fonksiyonu
-fn run_worker_thread(
-    mut config: AppConfig,
-    cmd_rx: Receiver<WorkerCommand>,
-    evt_tx: Sender<WorkerEvent>,
-) {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("Tokio runtime olusturulamadi");
+type KeyStateSnapshot = (usize, Vec<(usize, KeyStatus, usize)>);
 
-    let pool = Arc::new(TranslationPool::new());
-    let ocr = match WinMediaOcr::new(&config.source_lang) {
-        Ok(engine) => Some(engine),
-        Err(err) => {
-            eprintln!("Windows Media OCR baslatilamadi: {}", err);
-            None
+struct WorkerState {
+    config: AppConfig,
+    ocr: Option<WinMediaOcr>,
+    is_running: bool,
+    should_shutdown: bool,
+    epoch: u64,
+    prev_frame: Option<(RgbaImage, u64)>,
+    last_text: String,
+    last_spoken_text: String, // Ekrandan silinse bile son cevrilen repligi hatirlar
+    last_valid_seen: Option<Instant>,
+    empty_since: Option<Instant>,
+    last_error: Option<String>,
+    last_sent_key_state: Option<KeyStateSnapshot>,
+}
+
+impl WorkerState {
+    fn emit_error(&mut self, evt_tx: &Sender<WorkerEvent>, err: Option<String>) {
+        if self.last_error != err {
+            self.last_error = err.clone();
+            let _ = evt_tx.send(WorkerEvent::ErrorStatus(err));
         }
-    };
+    }
 
-    let mut is_running = false;
-    let mut prev_frame: Option<(RgbaImage, u64)> = None;
-    let mut last_text = String::new();
-    let mut last_spoken_text = String::new(); // Ekrandan silinse bile son cevrilen repligi hatirlar
-    let mut last_translated_text = String::new(); // Kendi cevirdigimiz Turkce metni tekrar okumayi onler
-    let mut last_valid_seen: Option<Instant> = None;
-    let mut empty_since: Option<Instant> = None;
-    let mut empty_frame_count: usize = 0;
+    fn clear_subtitle_state(&mut self, evt_tx: &Sender<WorkerEvent>, clear_spoken: bool) {
+        let had_text = !self.last_text.is_empty();
+        self.last_text.clear();
+        if clear_spoken {
+            self.last_spoken_text.clear();
+        }
+        self.last_valid_seen = None;
+        self.empty_since = None;
+        if had_text {
+            let _ = evt_tx.send(WorkerEvent::SubtitleCleared);
+        }
+    }
 
-    loop {
-        // 1. Gelen komutlari isle
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                WorkerCommand::UpdateConfig(new_cfg) => {
-                    let roi_changed = new_cfg.roi.x != config.roi.x
-                        || new_cfg.roi.y != config.roi.y
-                        || new_cfg.roi.width != config.roi.width
-                        || new_cfg.roi.height != config.roi.height
-                        || new_cfg.target_window_title != config.target_window_title
-                        || new_cfg.target_monitor_index != config.target_monitor_index;
-                    config = new_cfg;
-                    prev_frame = None;
-                    if roi_changed {
-                        last_text.clear();
-                        last_spoken_text.clear();
-                        last_translated_text.clear();
-                        last_valid_seen = None;
-                        empty_since = None;
-                        empty_frame_count = 0;
-                        let _ = evt_tx.send(WorkerEvent::SubtitleCleared);
-                    }
-                }
-                WorkerCommand::ClearSubtitle => {
-                    last_text.clear();
-                    last_spoken_text.clear();
-                    last_translated_text.clear();
-                    last_valid_seen = None;
-                    empty_since = None;
-                    empty_frame_count = 0;
-                    let _ = evt_tx.send(WorkerEvent::SubtitleCleared);
-                }
-                WorkerCommand::SetRunning(running) => {
-                    is_running = running;
-                    if !running {
-                        prev_frame = None;
-                        last_text.clear();
-                        last_spoken_text.clear();
-                        last_translated_text.clear();
-                        last_valid_seen = None;
-                        empty_since = None;
-                        empty_frame_count = 0;
-                        let _ = evt_tx.send(WorkerEvent::SubtitleCleared);
-                    }
-                }
-                WorkerCommand::TestKey(slot, key) => {
-                    let pool_clone = pool.clone();
-                    let evt_tx_clone = evt_tx.clone();
-                    rt.spawn(async move {
-                        let res = pool_clone.test_key(&key).await;
-                        let _ = evt_tx_clone.send(WorkerEvent::TestResult { slot, result: res });
-                    });
+    fn check_max_hold_timeout(&mut self, evt_tx: &Sender<WorkerEvent>) {
+        if !self.last_text.is_empty()
+            && self.config.auto_clear_subtitles
+            && self.config.max_hold_timeout_secs > 0
+        {
+            if let Some(seen_time) = self.last_valid_seen {
+                if seen_time.elapsed() >= Duration::from_secs(self.config.max_hold_timeout_secs) {
+                    // last_spoken_text korunur ki ayni replik ekranda duruyorsa yeniden basilmasin
+                    self.clear_subtitle_state(evt_tx, false);
                 }
             }
         }
+    }
+
+    fn emit_key_statuses_if_changed(&mut self, evt_tx: &Sender<WorkerEvent>) {
+        let statuses: Vec<_> = self
+            .config
+            .deepl_keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (i, k.status.clone(), k.characters_used))
+            .collect();
+        let snapshot = (self.config.active_key_index, statuses);
+        if self.last_sent_key_state.as_ref() != Some(&snapshot) {
+            self.last_sent_key_state = Some(snapshot.clone());
+            let _ = evt_tx.send(WorkerEvent::KeyStatusesUpdated {
+                keys: snapshot.1,
+                active_index: snapshot.0,
+            });
+        }
+    }
+
+    fn refresh_ocr_engine(&mut self, evt_tx: &Sender<WorkerEvent>) {
+        match WinMediaOcr::new(&self.config.source_lang) {
+            Ok(engine) => {
+                self.ocr = Some(engine);
+                self.emit_error(evt_tx, None);
+            }
+            Err(err) => {
+                self.ocr = None;
+                let msg = format!("Windows Media OCR baslatilamadi: {}", err);
+                eprintln!("{}", msg);
+                self.emit_error(evt_tx, Some(msg));
+            }
+        }
+    }
+}
+
+fn handle_worker_command(
+    cmd: WorkerCommand,
+    state: &mut WorkerState,
+    pool: &Arc<TranslationPool>,
+    rt: &tokio::runtime::Runtime,
+    evt_tx: &Sender<WorkerEvent>,
+    testing_slots: &Arc<Mutex<HashSet<usize>>>,
+) {
+    match cmd {
+        WorkerCommand::UpdateConfig(new_cfg) => {
+            let roi_changed = new_cfg.roi.x != state.config.roi.x
+                || new_cfg.roi.y != state.config.roi.y
+                || new_cfg.roi.width != state.config.roi.width
+                || new_cfg.roi.height != state.config.roi.height
+                || new_cfg.target_window_title != state.config.target_window_title
+                || new_cfg.target_monitor_index != state.config.target_monitor_index;
+            let lang_changed = new_cfg.source_lang != state.config.source_lang;
+            state.config = new_cfg;
+
+            if lang_changed || (state.is_running && state.ocr.is_none()) {
+                state.refresh_ocr_engine(evt_tx);
+            }
+
+            if roi_changed || lang_changed {
+                state.epoch = state.epoch.wrapping_add(1);
+                state.prev_frame = None;
+                state.clear_subtitle_state(evt_tx, true);
+                let _ = evt_tx.send(WorkerEvent::SubtitleCleared);
+            }
+        }
+        WorkerCommand::ClearSubtitle => {
+            state.epoch = state.epoch.wrapping_add(1);
+            state.clear_subtitle_state(evt_tx, true);
+            let _ = evt_tx.send(WorkerEvent::SubtitleCleared);
+        }
+        WorkerCommand::SetRunning(running) => {
+            state.epoch = state.epoch.wrapping_add(1);
+            state.is_running = running;
+            if running {
+                if state.ocr.is_none() {
+                    state.refresh_ocr_engine(evt_tx);
+                }
+            } else {
+                state.prev_frame = None;
+                state.clear_subtitle_state(evt_tx, true);
+                let _ = evt_tx.send(WorkerEvent::SubtitleCleared);
+                state.emit_error(evt_tx, None);
+            }
+        }
+        WorkerCommand::TestKey(slot, key) => {
+            {
+                let mut guard = testing_slots
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !guard.insert(slot) {
+                    return;
+                }
+            }
+            let pool_clone = pool.clone();
+            let evt_tx_clone = evt_tx.clone();
+            let slots_clone = testing_slots.clone();
+            rt.spawn(async move {
+                let res = pool_clone.test_key(&key).await;
+                {
+                    let mut guard = slots_clone
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.remove(&slot);
+                }
+                let _ = evt_tx_clone.send(WorkerEvent::TestResult {
+                    slot,
+                    key,
+                    result: res,
+                });
+            });
+        }
+        WorkerCommand::Shutdown => {
+            state.epoch = state.epoch.wrapping_add(1);
+            state.is_running = false;
+            state.should_shutdown = true;
+        }
+    }
+}
+
+fn drain_worker_commands(
+    cmd_rx: &Receiver<WorkerCommand>,
+    state: &mut WorkerState,
+    pool: &Arc<TranslationPool>,
+    rt: &tokio::runtime::Runtime,
+    evt_tx: &Sender<WorkerEvent>,
+    testing_slots: &Arc<Mutex<HashSet<usize>>>,
+) {
+    loop {
+        match cmd_rx.try_recv() {
+            Ok(cmd) => handle_worker_command(cmd, state, pool, rt, evt_tx, testing_slots),
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => {
+                state.should_shutdown = true;
+                state.is_running = false;
+                break;
+            }
+        }
+    }
+}
+
+/// Arka planda calisan asenkron / senkron isci fonksiyonu
+fn run_worker_thread(
+    config: AppConfig,
+    cmd_rx: Receiver<WorkerCommand>,
+    evt_tx: Sender<WorkerEvent>,
+) {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            let _ = evt_tx.send(WorkerEvent::ErrorStatus(Some(format!(
+                "Tokio runtime olusturulamadi: {}",
+                err
+            ))));
+            return;
+        }
+    };
+
+    let pool = Arc::new(TranslationPool::new());
+    let testing_slots = Arc::new(Mutex::new(HashSet::new()));
+
+    let mut state = WorkerState {
+        config,
+        ocr: None,
+        is_running: false,
+        should_shutdown: false,
+        epoch: 0,
+        prev_frame: None,
+        last_text: String::new(),
+        last_spoken_text: String::new(),
+        last_valid_seen: None,
+        empty_since: None,
+        last_error: None,
+        last_sent_key_state: None,
+    };
+    state.refresh_ocr_engine(&evt_tx);
+
+    while !state.should_shutdown {
+        // 1. Durmussa komut gelene kadar sifir CPU ile bekle; calisiyorsa bekleyen komutlari tuket
+        if !state.is_running {
+            match cmd_rx.recv() {
+                Ok(cmd) => {
+                    handle_worker_command(cmd, &mut state, &pool, &rt, &evt_tx, &testing_slots);
+                }
+                Err(RecvError) => {
+                    state.should_shutdown = true;
+                    break;
+                }
+            }
+        }
+        drain_worker_commands(&cmd_rx, &mut state, &pool, &rt, &evt_tx, &testing_slots);
+        if state.should_shutdown {
+            break;
+        }
 
         // 2. Calisma dongusu
-        if is_running {
+        if state.is_running {
+            if state.ocr.is_none() {
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+
             let capture_start = Instant::now();
 
             // Ekran altyazi bolgesini yakala
             match ScreenCapture::capture_roi(
-                config.target_monitor_index,
-                config.target_window_title.as_deref(),
-                &config.roi,
+                state.config.target_monitor_index,
+                state.config.target_window_title.as_deref(),
+                &state.config.roi,
             ) {
                 Ok(current_image) => {
                     let current_dhash = compute_dhash(&current_image);
 
-                    let should_process = if let Some((prev_img, prev_hash)) = &prev_frame {
+                    let should_process = if let Some((prev_img, prev_hash)) = &state.prev_frame {
                         let ham_dist = hamming_distance(*prev_hash, current_dhash);
                         if ham_dist <= 1 {
                             let (changed, _ratio) = calculate_image_diff(
                                 prev_img,
                                 &current_image,
-                                config.pixel_diff_threshold.max(0.015),
+                                state.config.pixel_diff_threshold.max(0.015),
                             );
                             changed
                         } else {
@@ -553,198 +833,218 @@ fn run_worker_thread(
                     };
 
                     if should_process {
-                        if let Some(ocr_engine) = &ocr {
+                        let ocr_res = if let Some(ocr_engine) = &state.ocr {
                             let ocr_start = Instant::now();
-                            let raw_text = ocr_engine
-                                .recognize_rgba(
-                                    current_image.as_raw(),
-                                    current_image.width(),
-                                    current_image.height(),
-                                )
-                                .unwrap_or_default();
+                            let raw_res = ocr_engine.recognize_rgba(
+                                current_image.as_raw(),
+                                current_image.width(),
+                                current_image.height(),
+                            );
+                            let source_lang = state.config.source_lang.clone();
 
-                            let mut cleaned = clean_ocr_text(&raw_text);
-                            let (mut is_valid, _reason) =
-                                AntiGarbageFilter::is_valid_subtitle(&cleaned);
+                            match raw_res {
+                                Ok(raw_text) => {
+                                    let mut cleaned =
+                                        clean_ocr_text_for_lang(&raw_text, &source_lang);
+                                    let (mut is_valid, _reason) =
+                                        AntiGarbageFilter::is_valid_subtitle_for_lang(
+                                            &cleaned,
+                                            &source_lang,
+                                        );
 
-                            // Eger ham goruntu karisik oyun arka plani yuzunden okunamadiysa veya
-                            // cop/gurultu urettiyse, parlak altyazi izole maskesiyle (binarize) tekrar dene!
-                            if !is_valid {
-                                let isolated = isolate_subtitle_for_ocr(&current_image);
-                                let iso_raw = ocr_engine
-                                    .recognize_rgba(
-                                        isolated.as_raw(),
-                                        isolated.width(),
-                                        isolated.height(),
-                                    )
-                                    .unwrap_or_default();
-                                let iso_cleaned = clean_ocr_text(&iso_raw);
-                                let (iso_valid, _) =
-                                    AntiGarbageFilter::is_valid_subtitle(&iso_cleaned);
-                                if iso_valid {
-                                    cleaned = iso_cleaned;
-                                    is_valid = true;
+                                    // Eger ham goruntu karisik arka plan yuzunden okunamadiysa veya
+                                    // cop/gurultu urettiyse, parlak altyazi izole maskesiyle tekrar dene!
+                                    if !is_valid {
+                                        let isolated = isolate_subtitle_for_ocr(&current_image);
+                                        if let Ok(iso_raw) = ocr_engine.recognize_rgba(
+                                            isolated.as_raw(),
+                                            isolated.width(),
+                                            isolated.height(),
+                                        ) {
+                                            let iso_cleaned =
+                                                clean_ocr_text_for_lang(&iso_raw, &source_lang);
+                                            let (iso_valid, _) =
+                                                AntiGarbageFilter::is_valid_subtitle_for_lang(
+                                                    &iso_cleaned,
+                                                    &source_lang,
+                                                );
+                                            if iso_valid {
+                                                cleaned = iso_cleaned;
+                                                is_valid = true;
+                                            }
+                                        }
+                                    }
+
+                                    let ocr_ms = ocr_start.elapsed().as_millis() as u64;
+                                    Ok((is_valid, cleaned, ocr_ms))
+                                }
+                                Err(err) => Err(err),
+                            }
+                        } else {
+                            Err("OCR motoru hazir degil".to_string())
+                        };
+
+                        match ocr_res {
+                            Ok((is_valid, cleaned, ocr_ms)) => {
+                                state.emit_error(&evt_tx, None);
+
+                                if is_valid {
+                                    // Gecerli bir oyun altyazisi bulundu: bosluk sayacini sifirla
+                                    state.empty_since = None;
+
+                                    // Fuzzy Similarity kontrolu: Eger su an ekranda olan metinle %84+ ayniysa
+                                    // ufak bir OCR titremesidir, hicbir islem yapma!
+                                    let is_active_duplicate = !state.last_text.is_empty()
+                                        && calculate_text_similarity(&cleaned, &state.last_text)
+                                            >= 0.84;
+
+                                    // Eger altyazi max_hold_timeout yuzunden ekrandan gizlendiyse ama oyun
+                                    // sahnesinde ayni replik hala duruyorsa (last_spoken_text ile %84+ ayniysa),
+                                    // tekrar tekrar cevirip ekrana getirme!
+                                    let is_already_spoken_and_timed_out = state.last_text.is_empty()
+                                        && !state.last_spoken_text.is_empty()
+                                        && calculate_text_similarity(
+                                            &cleaned,
+                                            &state.last_spoken_text,
+                                        ) >= 0.84;
+
+                                    if is_active_duplicate {
+                                        state.check_max_hold_timeout(&evt_tx);
+                                    } else if !is_already_spoken_and_timed_out {
+                                        let pre_epoch = state.epoch;
+                                        let trans_start = Instant::now();
+                                        let pool_clone = pool.clone();
+                                        let cleaned_clone = cleaned.clone();
+                                        let mut tx_config = state.config.clone();
+
+                                        let trans_outcome = rt.block_on(async {
+                                            let mut fut = std::pin::pin!(
+                                                pool_clone.translate(&cleaned_clone, &mut tx_config)
+                                            );
+                                            let mut tick =
+                                                tokio::time::interval(Duration::from_millis(25));
+                                            tick.set_missed_tick_behavior(
+                                                tokio::time::MissedTickBehavior::Skip,
+                                            );
+                                            loop {
+                                                tokio::select! {
+                                                    res = &mut fut => break Some(res),
+                                                    _ = tick.tick() => {
+                                                        drain_worker_commands(&cmd_rx, &mut state, &pool, &rt, &evt_tx, &testing_slots);
+                                                        if state.should_shutdown || !state.is_running || state.epoch != pre_epoch {
+                                                            break None;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        });
+
+                                        drain_worker_commands(
+                                            &cmd_rx,
+                                            &mut state,
+                                            &pool,
+                                            &rt,
+                                            &evt_tx,
+                                            &testing_slots,
+                                        );
+
+                                        if let Some(res) = trans_outcome {
+                                            // Anahtar durum guncellemelerini (hata dahil) eslesen anahtarlara uygula
+                                            for (i, dst) in
+                                                state.config.deepl_keys.iter_mut().enumerate()
+                                            {
+                                                if let Some(src) = tx_config.deepl_keys.get(i) {
+                                                    if dst.key == src.key {
+                                                        dst.status = src.status.clone();
+                                                        dst.characters_used = src.characters_used;
+                                                    }
+                                                }
+                                            }
+                                            state.config.active_key_index =
+                                                tx_config.active_key_index;
+                                            state.emit_key_statuses_if_changed(&evt_tx);
+
+                                            if !state.should_shutdown
+                                                && state.is_running
+                                                && state.epoch == pre_epoch
+                                            {
+                                                match res {
+                                                    Ok(ok_res) => {
+                                                        state.last_text = cleaned.clone();
+                                                        state.last_spoken_text = cleaned.clone();
+                                                        state.last_valid_seen =
+                                                            Some(Instant::now());
+                                                        state.emit_error(&evt_tx, None);
+
+                                                        let trans_ms =
+                                                            trans_start.elapsed().as_millis()
+                                                                as u64;
+                                                        let _ = evt_tx.send(
+                                                            WorkerEvent::SubtitleUpdate {
+                                                                original: cleaned_clone,
+                                                                translated: ok_res.translated_text,
+                                                                engine: ok_res.used_engine,
+                                                                ocr_ms,
+                                                                trans_ms,
+                                                            },
+                                                        );
+                                                    }
+                                                    Err(err) => {
+                                                        state.emit_error(
+                                                            &evt_tx,
+                                                            Some(format!("Ceviri hatasi: {}", err)),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    // Ekranda altyazi yok veya silindi!
+                                    // Hem last_text hem de max_hold ile gizlenmis last_spoken_text'i clear_delay_ms sonunda temizle.
+                                    if (!state.last_text.is_empty()
+                                        || !state.last_spoken_text.is_empty())
+                                        && state.config.auto_clear_subtitles
+                                    {
+                                        let elapsed_empty = state
+                                            .empty_since
+                                            .get_or_insert_with(Instant::now)
+                                            .elapsed();
+                                        let delay =
+                                            Duration::from_millis(state.config.clear_delay_ms);
+
+                                        if elapsed_empty >= delay {
+                                            state.clear_subtitle_state(&evt_tx, true);
+                                        }
+                                    }
                                 }
                             }
-
-                            let ocr_ms = ocr_start.elapsed().as_millis() as u64;
-
-                            if is_valid {
-                                // Gecerli bir oyun altyazisi bulundu: bosluk sayaclarini sifirla
-                                empty_frame_count = 0;
-                                empty_since = None;
-
-                                // Eger yedek masaustu yakalama (BitBlt) devreye girdiyse ve ekranda kendi
-                                // gosterdigimiz Turkce ceviri metnini okuduysak (%68+ benzerlik), bunu yoksay!
-                                let is_own_translation = !last_translated_text.is_empty()
-                                    && calculate_text_similarity(&cleaned, &last_translated_text)
-                                        >= 0.68;
-
-                                // Fuzzy Similarity kontrolu: Eger su an ekranda olan metinle %84+ ayniysa
-                                // ufak bir OCR titremesidir, hicbir islem yapma!
-                                let is_active_duplicate = is_own_translation
-                                    || (!last_text.is_empty()
-                                        && calculate_text_similarity(&cleaned, &last_text) >= 0.84);
-
-                                // Eger altyazi max_hold_timeout yuzunden ekrandan gizlendiyse ama oyun
-                                // sahnesinde ayni replik hala duruyorsa (last_spoken_text ile %84+ ayniysa),
-                                // tekrar tekrar cevirip ekrana getirme!
-                                let is_already_spoken_and_timed_out = last_text.is_empty()
-                                    && !last_spoken_text.is_empty()
-                                    && calculate_text_similarity(&cleaned, &last_spoken_text) >= 0.84;
-
-                                if is_active_duplicate {
-                                    // Watchdog: Eger max_hold_timeout dolduysa ve ayni metin ekranda asili kaldiysa temizle
-                                    if config.auto_clear_subtitles && config.max_hold_timeout_secs > 0 {
-                                        if let Some(seen_time) = last_valid_seen {
-                                            if seen_time.elapsed()
-                                                >= Duration::from_secs(config.max_hold_timeout_secs)
-                                            {
-                                                last_text.clear();
-                                                last_translated_text.clear();
-                                                last_valid_seen = None;
-                                                let _ = evt_tx.send(WorkerEvent::SubtitleCleared);
-                                            }
-                                        }
-                                    }
-                                } else if !is_already_spoken_and_timed_out {
-                                    last_text = cleaned.clone();
-                                    last_spoken_text = cleaned.clone();
-                                    last_valid_seen = Some(Instant::now());
-
-                                    // Ceviri islemi (TranslationCache de ayrica %86 fuzzy koruma saglar)
-                                    let trans_start = Instant::now();
-                                    let pool_clone = pool.clone();
-                                    let evt_tx_clone = evt_tx.clone();
-                                    let cleaned_clone = cleaned.clone();
-
-                                    rt.block_on(async {
-                                        match pool_clone
-                                            .translate(&cleaned_clone, &mut config)
-                                            .await
-                                        {
-                                            Ok(res) => {
-                                                let trans_ms =
-                                                    trans_start.elapsed().as_millis() as u64;
-                                                last_translated_text = res.translated_text.clone();
-                                                let _ = evt_tx_clone.send(
-                                                    WorkerEvent::SubtitleUpdate {
-                                                        original: cleaned_clone,
-                                                        translated: res.translated_text,
-                                                        engine: res.used_engine,
-                                                        ocr_ms,
-                                                        trans_ms,
-                                                    },
-                                                );
-
-                                                // Anahtar durumlari degismisse UI'a gonder
-                                                let statuses: Vec<_> = config
-                                                    .deepl_keys
-                                                    .iter()
-                                                    .enumerate()
-                                                    .map(|(i, k)| {
-                                                        (i, k.status.clone(), k.characters_used)
-                                                    })
-                                                    .collect();
-
-                                                let _ = evt_tx_clone.send(
-                                                    WorkerEvent::KeyStatusesUpdated {
-                                                        keys: statuses,
-                                                        active_index: config.active_key_index,
-                                                    },
-                                                );
-                                            }
-                                            Err(err) => {
-                                                let _ = evt_tx_clone.send(
-                                                    WorkerEvent::SubtitleUpdate {
-                                                        original: cleaned_clone,
-                                                        translated: format!("[Hata: {}]", err),
-                                                        engine: "Hata".to_string(),
-                                                        ocr_ms,
-                                                        trans_ms: 0,
-                                                    },
-                                                );
-                                            }
-                                        }
-                                    });
-                                }
-                            } else {
-                                // Ekranda altyazi yok veya silindi!
-                                if !last_text.is_empty() && config.auto_clear_subtitles {
-                                    empty_frame_count += 1;
-                                    let elapsed_empty =
-                                        empty_since.get_or_insert_with(Instant::now).elapsed();
-                                    let delay = Duration::from_millis(config.clear_delay_ms);
-
-                                    // Belirlenen gecikme suresi dolduysa veya arka arkaya 2 bos kare yakalandiysa:
-                                    if elapsed_empty >= delay || empty_frame_count >= 2 {
-                                        last_text.clear();
-                                        last_spoken_text.clear(); // Gercekten bos ekran goruldugunde sifirla
-                                        last_translated_text.clear();
-                                        last_valid_seen = None;
-                                        empty_since = None;
-                                        empty_frame_count = 0;
-                                        let _ = evt_tx.send(WorkerEvent::SubtitleCleared);
-                                    }
-                                }
+                            Err(ocr_err) => {
+                                state.emit_error(&evt_tx, Some(format!("OCR hatasi: {}", ocr_err)));
+                                state.check_max_hold_timeout(&evt_tx);
                             }
                         }
                     } else {
                         // Goruntu degismedi (statik kare).
-                        // Watchdog Zaman Asimi Kontrolu: Eger altyazi ekranda cok uzun sure (max_hold) takildiysa temizle
-                        if !last_text.is_empty()
-                            && config.auto_clear_subtitles
-                            && config.max_hold_timeout_secs > 0
-                        {
-                            if let Some(seen_time) = last_valid_seen {
-                                if seen_time.elapsed()
-                                    >= Duration::from_secs(config.max_hold_timeout_secs)
-                                {
-                                    last_text.clear();
-                                    last_translated_text.clear();
-                                    last_valid_seen = None;
-                                    empty_since = None;
-                                    empty_frame_count = 0;
-                                    let _ = evt_tx.send(WorkerEvent::SubtitleCleared);
-                                }
-                            }
-                        }
+                        state.emit_error(&evt_tx, None);
+                        state.check_max_hold_timeout(&evt_tx);
                     }
 
-                    prev_frame = Some((current_image, current_dhash));
+                    state.prev_frame = Some((current_image, current_dhash));
                 }
-                Err(_err) => {
-                    // Ekran yakalama hatasi (minimized vb.)
+                Err(cap_err) => {
+                    // Ekran/pencere yakalama hatasi (minimized, kapatilmis veya ROI disi)
+                    state.emit_error(&evt_tx, Some(format!("Yakalama hatasi: {}", cap_err)));
+                    state.check_max_hold_timeout(&evt_tx);
                 }
             }
 
             let elapsed = capture_start.elapsed();
-            let target_interval = Duration::from_millis(config.capture_interval_ms);
+            let target_interval =
+                Duration::from_millis(state.config.capture_interval_ms.max(10));
             if elapsed < target_interval {
                 thread::sleep(target_interval - elapsed);
             }
-        } else {
-            thread::sleep(Duration::from_millis(100));
         }
     }
 }

@@ -1,17 +1,64 @@
 use crate::config::AppConfig;
-use crate::emulator::scenes::{get_standard_game_scenes, GameScreenRenderer};
-use crate::ocr::{calculate_text_similarity, clean_ocr_text, AntiGarbageFilter, WinMediaOcr};
+use crate::emulator::scenes::{get_standard_game_scenes, GameScene, GameScreenRenderer};
+use crate::ocr::{
+    calculate_text_similarity, clean_ocr_text, sanitize_turkish_translation, AntiGarbageFilter,
+    WinMediaOcr,
+};
 use crate::translation::TranslationPool;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+fn offline_mock_translate(scene: &GameScene, cleaned_ocr: &str) -> Result<(String, &'static str), String> {
+    if cleaned_ocr.trim().is_empty() {
+        return Err("Bos OCR metni".to_string());
+    }
+    let sanitized = sanitize_turkish_translation(scene.expected_turkish);
+    Ok((sanitized, "Offline Mock"))
+}
+
+fn validate_scene_result(
+    scene: &GameScene,
+    cleaned_ocr: &str,
+    translated: &str,
+) -> Vec<String> {
+    let similarity = calculate_text_similarity(cleaned_ocr, scene.english_dialog);
+    let translated = translated.trim();
+    let mut problems: Vec<String> = Vec::new();
+    if similarity < 0.90 {
+        problems.push(format!("OCR benzerligi dusuk ({:.2} < 0.90)", similarity));
+    }
+    if translated.is_empty() {
+        problems.push("ceviri bos".to_string());
+    }
+    if translated.contains('\u{FFFD}') {
+        problems.push("ceviride bozuk karakter var".to_string());
+    }
+    if translated.eq_ignore_ascii_case(scene.english_dialog) {
+        problems.push("ceviri orijinalle ayni (cevrilmemis)".to_string());
+    }
+    problems
+}
 
 /// Tum sahneler gercekten dogrulanirsa `true` doner (OCR benzerligi + ceviri sagligi).
-pub async fn run_automated_emulator_test() -> bool {
+/// `live_translate == false` iken canli aga bagimli olmayan offline/mock ceviri kullanir.
+pub async fn run_automated_emulator_test(live_translate: bool) -> bool {
     println!("================================================================================");
     println!("          x-sub - OYUN EMULATORU VE GERCEK ZAMANLI DOGRULAMA TESTI              ");
     println!("================================================================================");
-    println!("Populer oyunlardan alinan farkli sahneler uzerinde uctan uca test yapiliyor:\n");
+    println!(
+        "Mod: {} | Populer oyunlardan alinan farkli sahneler uzerinde uctan uca test yapiliyor:\n",
+        if live_translate {
+            "CANLI CEVIRI (--live)"
+        } else {
+            "OFFLINE / MOCK CEVIRI (varsayilan)"
+        }
+    );
 
     let renderer = GameScreenRenderer::new();
+    if !renderer.has_font() {
+        println!("[HATA] Sistem fontu bulunamadigi icin emulator testi baslatilamadi.");
+        return false;
+    }
+
     let scenes = get_standard_game_scenes();
     let mut config = AppConfig {
         fallback_to_google: true,
@@ -46,13 +93,25 @@ pub async fn run_automated_emulator_test() -> bool {
         println!("   [Orijinal Metin]     : \"{}\"", scene.english_dialog);
 
         // 1. Kareyi Emulasyonda Uret
-        let frame = renderer.render_scene(scene);
+        let frame = match renderer.try_render_scene(scene) {
+            Ok(img) => img,
+            Err(err) => {
+                println!("   [RENDER HATASI]      : {}", err);
+                println!("   [DURUM]              : BASARISIZ [FAIL]");
+                continue;
+            }
+        };
 
         // 2. OCR ile Oku
         let t_ocr = Instant::now();
-        let raw_ocr = ocr
-            .recognize_rgba(frame.as_raw(), frame.width(), frame.height())
-            .unwrap_or_default();
+        let raw_ocr = match ocr.recognize_rgba(frame.as_raw(), frame.width(), frame.height()) {
+            Ok(txt) => txt,
+            Err(err) => {
+                println!("   [OCR HATASI]         : {}", err);
+                println!("   [DURUM]              : BASARISIZ [FAIL]");
+                continue;
+            }
+        };
         let ocr_ms = t_ocr.elapsed().as_millis();
         let cleaned_ocr = clean_ocr_text(&raw_ocr);
 
@@ -72,37 +131,32 @@ pub async fn run_automated_emulator_test() -> bool {
             continue;
         }
 
-        // 4. Turkceye Cevir
+        // 4. Turkceye Cevir (Offline Mock veya Canli)
         let t_trans = Instant::now();
-        match pool.translate(&cleaned_ocr, &mut config).await {
-            Ok(trans_res) => {
+        let trans_outcome: Result<(String, String), String> = if live_translate {
+            if index > 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            pool.translate(&cleaned_ocr, &mut config)
+                .await
+                .map(|r| (r.translated_text, r.used_engine))
+        } else {
+            offline_mock_translate(scene, &cleaned_ocr)
+                .map(|(txt, eng)| (txt, eng.to_string()))
+        };
+
+        match trans_outcome {
+            Ok((translated_text, used_engine)) => {
                 let trans_ms = t_trans.elapsed().as_millis();
-                println!(
-                    "   [Turkce Ceviri]      : \"{}\"",
-                    trans_res.translated_text
-                );
+                println!("   [Turkce Ceviri]      : \"{}\"", translated_text);
                 println!(
                     "   [Ceviri Motoru]      : {} (Sure: {}ms)",
-                    trans_res.used_engine, trans_ms
+                    used_engine, trans_ms
                 );
                 println!("   [Beklenen Turkce Anlam]: \"{}\"", scene.expected_turkish);
 
-                // Dogrulama: OCR orijinal metne yeterince yakin mi, ceviri saglikli mi?
                 let similarity = calculate_text_similarity(&cleaned_ocr, scene.english_dialog);
-                let translated = trans_res.translated_text.trim();
-                let mut problems: Vec<String> = Vec::new();
-                if similarity < 0.90 {
-                    problems.push(format!("OCR benzerligi dusuk ({:.2} < 0.90)", similarity));
-                }
-                if translated.is_empty() {
-                    problems.push("ceviri bos".to_string());
-                }
-                if translated.contains('\u{FFFD}') {
-                    problems.push("ceviride bozuk karakter var".to_string());
-                }
-                if translated.eq_ignore_ascii_case(scene.english_dialog) {
-                    problems.push("ceviri orijinalle ayni (cevrilmemis)".to_string());
-                }
+                let problems = validate_scene_result(scene, &cleaned_ocr, &translated_text);
                 println!("   [OCR Benzerlik]      : {:.2}", similarity);
                 if problems.is_empty() {
                     println!("   [DURUM]              : BASARILI [OK]");
@@ -121,6 +175,13 @@ pub async fn run_automated_emulator_test() -> bool {
         }
     }
 
+    // Ek negatif dogrulama: Bos metin / cop filtre reddi
+    let (empty_valid, _) = AntiGarbageFilter::is_valid_subtitle("");
+    if empty_valid {
+        println!("[HATA] Bos altyazi cop filtresinden gecti!");
+        return false;
+    }
+
     println!("================================================================================");
     println!("                             TEST RAPORU SONUCU                                 ");
     println!("================================================================================");
@@ -136,4 +197,37 @@ pub async fn run_automated_emulator_test() -> bool {
     }
     println!("================================================================================\n");
     passed_count == total_scenes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_offline_mock_translate_all_scenes_valid() {
+        let scenes = get_standard_game_scenes();
+        for scene in &scenes {
+            let (translated, engine) =
+                offline_mock_translate(scene, scene.english_dialog).expect("mock ceviri basarili olmali");
+            assert_eq!(engine, "Offline Mock");
+            let problems = validate_scene_result(scene, scene.english_dialog, &translated);
+            assert!(
+                problems.is_empty(),
+                "Sahne dogrulama hatasi ({}): {:?}",
+                scene.game_name,
+                problems
+            );
+        }
+    }
+
+    #[test]
+    fn test_validate_scene_result_detects_failures() {
+        let scenes = get_standard_game_scenes();
+        let scene = &scenes[0];
+
+        assert!(!validate_scene_result(scene, "wrong text", "Turkce").is_empty());
+        assert!(!validate_scene_result(scene, scene.english_dialog, "").is_empty());
+        assert!(!validate_scene_result(scene, scene.english_dialog, "abc\u{FFFD}").is_empty());
+        assert!(!validate_scene_result(scene, scene.english_dialog, scene.english_dialog).is_empty());
+    }
 }

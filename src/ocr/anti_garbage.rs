@@ -6,8 +6,13 @@ pub struct AntiGarbageFilter;
 
 impl AntiGarbageFilter {
     /// "00:04", "8:21", "9.11.2026", "3.19" gibi saat/tarih/sayac benzeri belirteci mi?
+    /// Fiyatlari ($3.50) veya tek noktali ondalik sayilari saat/tarih sanmaz.
     fn is_clock_or_date(token: &str) -> bool {
-        let t = token.trim_matches(|c: char| !c.is_ascii_digit());
+        let trimmed_tok = token.trim();
+        if trimmed_tok.starts_with(['$', '€', '£', '₺', '¥', 'v', 'V']) {
+            return false;
+        }
+        let t = trimmed_tok.trim_matches(|c: char| !c.is_ascii_digit());
         if t.is_empty()
             || !t
                 .chars()
@@ -15,34 +20,45 @@ impl AntiGarbageFilter {
         {
             return false;
         }
-        let groups: Vec<&str> = t.split([':', '.', '/']).collect();
-        groups.len() >= 2 && groups.iter().all(|g| !g.is_empty() && g.len() <= 4)
+        if t.contains(':') {
+            let groups: Vec<&str> = t.split(':').collect();
+            return groups.len() >= 2 && groups.iter().all(|g| !g.is_empty() && g.len() <= 4);
+        }
+        let groups: Vec<&str> = t.split(['.', '/']).collect();
+        groups.len() >= 3 && groups.iter().all(|g| !g.is_empty() && g.len() <= 4)
     }
 
-    /// Metnin cevrilmeye deger gecerli bir altyazi olup olmadigini dogrular.
+    /// Metnin cevrilmeye deger gecerli bir altyazi olup olmadigini dogrular (varsayilan Ingilizce kaynak).
     /// Gecersizse (cop/gurultu ise) `false` dondurur.
     pub fn is_valid_subtitle(text: &str) -> (bool, &'static str) {
+        Self::is_valid_subtitle_for_lang(text, "en")
+    }
+
+    /// Belirtilen kaynak dile gore metnin gecerli bir altyazi olup olmadigini dogrular.
+    pub fn is_valid_subtitle_for_lang(text: &str, source_lang: &str) -> (bool, &'static str) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return (false, "Bos metin");
         }
 
-        // Kural 1: Minimum mantikli uzunluk (en az 3 karakter)
-        if trimmed.chars().count() < 3 {
+        // Kural 1: Minimum mantikli uzunluk (en az 2 karakter: "OK", "No", "Go", "Hi")
+        if trimmed.chars().count() < 2 {
             return (false, "Cok kisa metin");
-        }
-
-        // Kural 1b: En az 2 harf iceren gercek bir kelime olmali ("123", "a1", "--" gibi parazitleri ele)
-        let has_real_word = trimmed
-            .split_whitespace()
-            .any(|w| w.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2);
-        if !has_real_word {
-            return (false, "Gecerli kelime bulunamadi");
         }
 
         let words: Vec<&str> = trimmed.split_whitespace().collect();
         if words.is_empty() {
             return (false, "Kelime bulunamadi");
+        }
+
+        // Kural 1b: En az 2 harf iceren gercek bir kelime veya "I?" / "A!" gibi tek harfli replik olmali
+        let has_real_word = words
+            .iter()
+            .any(|w| w.chars().filter(|c| c.is_alphabetic()).count() >= 2)
+            || (words.len() == 1
+                && matches!(trimmed, "I?" | "I!" | "A!" | "A?"));
+        if !has_real_word {
+            return (false, "Gecerli kelime bulunamadi");
         }
 
         // Kural 2: Kelime Tekrari Dongusu (Loop Detection)
@@ -107,22 +123,24 @@ impl AntiGarbageFilter {
             .count();
         let clock_like = words.iter().filter(|w| Self::is_clock_or_date(w)).count();
         let slash_count = trimmed.matches('/').count();
-        if clock_like >= 1 && digit_tokens >= 2 {
+        if clock_like >= 1 && (digit_tokens >= 3 || (digit_tokens >= 2 && words.len() <= 5)) {
             return (false, "Saat/tarih iceren masaustu yazisi");
         }
-        if digit_tokens >= 3 && digit_tokens * 4 >= words.len() {
+        if digit_tokens >= 4 && digit_tokens * 4 >= words.len() {
             return (false, "Cok fazla sayi iceren parazit metin");
         }
         if slash_count >= 2 && digit_tokens >= 1 {
             return (false, "Sayac/ayirici dizisi (masaustu paraziti)");
         }
 
-        // Kaynak dil Ingilizce: ingilizce altyazida bulunmayan Turkce harfler (ı, ş, ğ, İ)
+        // Kaynak dil Ingilizce ise: ingilizce altyazida bulunmayan Turkce harfler (ı, ş, ğ, İ)
         // ekranda zaten Turkce bir yazi (tarayici, gorev cubugu, ceviri katmani) oldugunu gosterir.
-        // Katmanin kendi ciktisini tekrar okuyup cevirmesini de engeller.
-        if trimmed
-            .chars()
-            .any(|c| matches!(c, 'ı' | 'ş' | 'Ş' | 'ğ' | 'Ğ' | 'İ'))
+        let is_english_source = source_lang.trim().is_empty()
+            || source_lang.trim().to_ascii_lowercase().starts_with("en");
+        if is_english_source
+            && trimmed
+                .chars()
+                .any(|c| matches!(c, 'ı' | 'ş' | 'Ş' | 'ğ' | 'Ğ' | 'İ'))
         {
             return (false, "Zaten Turkce metin (kaynak dil Ingilizce)");
         }
@@ -149,6 +167,8 @@ impl AntiGarbageFilter {
                             | '“'
                             | '”'
                             | '…'
+                            | '«'
+                            | '»'
                     )
             })
             .count();
@@ -158,8 +178,7 @@ impl AntiGarbageFilter {
         for c in trimmed.chars() {
             if c.is_alphabetic() || c.is_numeric() {
                 alphanumeric_chars += 1;
-            } else if matches!(c, '•' | '»' | '«' | '§' | '©' | '®' | '™' | '`' | '~' | '¶')
-            {
+            } else if matches!(c, '•' | '§' | '©' | '®' | '™' | '`' | '~' | '¶') {
                 suspicious_symbols += 1;
             }
         }
@@ -257,5 +276,26 @@ mod tests {
             let (valid, reason) = AntiGarbageFilter::is_valid_subtitle(s);
             assert!(valid, "'{}' reddedildi: {}", s, reason);
         }
+    }
+
+    #[test]
+    fn test_allow_short_subtitles_prices_and_turkish_source() {
+        for s in [
+            "OK",
+            "No",
+            "Go",
+            "I?",
+            "It costs $3.50 or $4.00.",
+            "Meet me between 3:30 and 4:00.",
+            "1, 2, 3, go!",
+            "«Hello!»",
+        ] {
+            let (valid, reason) = AntiGarbageFilter::is_valid_subtitle(s);
+            assert!(valid, "'{}' reddedildi: {}", s, reason);
+        }
+
+        let (tr_valid, tr_reason) =
+            AntiGarbageFilter::is_valid_subtitle_for_lang("Merhaba dünya, şeker güzeldir.", "tr");
+        assert!(tr_valid, "Turkce kaynak reddedildi: {}", tr_reason);
     }
 }

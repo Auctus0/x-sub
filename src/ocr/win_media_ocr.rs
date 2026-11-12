@@ -28,6 +28,34 @@ impl WinMediaOcr {
         list
     }
 
+    fn select_language_tag(available: &[String], preferred_lang: &str) -> Option<String> {
+        let pref = preferred_lang.trim().to_lowercase();
+        if !pref.is_empty() {
+            // 1. Tam eslesme (orn: "en-GB", "tr-TR", "ja")
+            if let Some(exact) = available.iter().find(|tag| tag.to_lowercase() == pref) {
+                return Some(exact.clone());
+            }
+            // 2. "en" istendiyse varsa "en-US", yoksa diger "en-*" lehcelerini sec
+            if pref == "en" {
+                if let Some(en_us) = available.iter().find(|tag| tag.to_lowercase() == "en-us") {
+                    return Some(en_us.clone());
+                }
+            }
+            // 3. Onek eslesmesi (orn: "tr" -> "tr-TR", "fr" -> "fr-FR")
+            if let Some(prefix) = available
+                .iter()
+                .find(|tag| tag.to_lowercase().starts_with(&pref))
+            {
+                return Some(prefix.clone());
+            }
+        }
+        // 4. Yedek olarak en-US
+        available
+            .iter()
+            .find(|tag| tag.to_lowercase() == "en-us")
+            .cloned()
+    }
+
     /// Belirtilen dil kodu icin (orn: "en" veya "en-US") OCR motorunu baslatir.
     /// Eger bulunamazsa sistem profil diline veya mevcut ilk dile duser.
     pub fn new(preferred_lang: &str) -> Result<Self, String> {
@@ -36,17 +64,7 @@ impl WinMediaOcr {
             return Err("Sistemde yuklu hicbir Windows OCR dil paketi bulunamadi.".to_string());
         }
 
-        // 1. Oncelik: Tam eslesen dil (orn: "en-US" veya "en-GB")
-        let matched_tag = available
-            .iter()
-            .find(|tag| tag.to_lowercase() == "en-us")
-            .or_else(|| {
-                available.iter().find(|tag| {
-                    tag.to_lowercase()
-                        .starts_with(&preferred_lang.to_lowercase())
-                })
-            })
-            .cloned();
+        let matched_tag = Self::select_language_tag(&available, preferred_lang);
 
         let engine = if let Some(tag) = &matched_tag {
             let hstring = HSTRING::from(tag.as_str());
@@ -102,6 +120,34 @@ impl WinMediaOcr {
             return Ok(String::new());
         }
 
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "Goruntu piksel tampon boyutu tasti".to_string())?;
+        if rgba_pixels.len() != expected_len {
+            return Err(format!(
+                "RGBA tampon boyutu uyusmuyor: beklenen {} bayt, gelen {} bayt ({}x{})",
+                expected_len,
+                rgba_pixels.len(),
+                width,
+                height
+            ));
+        }
+
+        let w_i32 =
+            i32::try_from(width).map_err(|_| "Goruntu genisligi i32 sinirini asiyor".to_string())?;
+        let h_i32 = i32::try_from(height)
+            .map_err(|_| "Goruntu yuksekligi i32 sinirini asiyor".to_string())?;
+
+        if let Ok(max_dim) = OcrEngine::MaxImageDimension() {
+            if width > max_dim || height > max_dim {
+                return Err(format!(
+                    "Goruntu boyutu Windows OCR sinirini ({}px) asiyor: {}x{}",
+                    max_dim, width, height
+                ));
+            }
+        }
+
         // RGBA -> BGRA donusumu (Windows SoftwareBitmap Bgra8 formatini tercih eder)
         let mut bgra_pixels = Vec::with_capacity(rgba_pixels.len());
         #[allow(clippy::chunks_exact_to_as_chunks)]
@@ -123,8 +169,8 @@ impl WinMediaOcr {
         let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
             &buffer,
             BitmapPixelFormat::Bgra8,
-            width as i32,
-            height as i32,
+            w_i32,
+            h_i32,
         )
         .map_err(|e| format!("SoftwareBitmap olusturulamadi: {:?}", e))?;
 
@@ -143,5 +189,37 @@ impl WinMediaOcr {
             .map_err(|e| format!("OCR metin okuma hatasi: {:?}", e))?;
 
         Ok(text.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_select_language_tag_prefers_requested_language() {
+        let available = vec![
+            "en-US".to_string(),
+            "en-GB".to_string(),
+            "tr-TR".to_string(),
+            "ja-JP".to_string(),
+        ];
+
+        assert_eq!(
+            WinMediaOcr::select_language_tag(&available, "tr").as_deref(),
+            Some("tr-TR")
+        );
+        assert_eq!(
+            WinMediaOcr::select_language_tag(&available, "en-GB").as_deref(),
+            Some("en-GB")
+        );
+        assert_eq!(
+            WinMediaOcr::select_language_tag(&available, "en").as_deref(),
+            Some("en-US")
+        );
+        assert_eq!(
+            WinMediaOcr::select_language_tag(&available, "de").as_deref(),
+            Some("en-US")
+        );
     }
 }

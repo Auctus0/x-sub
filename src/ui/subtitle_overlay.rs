@@ -13,7 +13,9 @@ impl SubtitleOverlay {
         let mut should_save = false;
 
         // Secili ROI alani degistiginde overlay penceresini de ayni alan uzerinde tut
-        if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
+        let outer_rect = ctx.input(|i| i.viewport().outer_rect);
+        let inner_rect = ctx.input(|i| i.viewport().inner_rect);
+        if let Some(r) = outer_rect {
             if (r.min.x - config.overlay.window_x).abs() > 2.0
                 || (r.min.y - config.overlay.window_y).abs() > 2.0
             {
@@ -22,8 +24,10 @@ impl SubtitleOverlay {
                     config.overlay.window_y,
                 )));
             }
-            if (r.width() - config.overlay.window_w).abs() > 2.0
-                || (r.height() - config.overlay.window_h).abs() > 2.0
+        }
+        if let Some(ir) = inner_rect {
+            if (ir.width() - config.overlay.window_w).abs() > 2.0
+                || (ir.height() - config.overlay.window_h).abs() > 2.0
             {
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(
                     config.overlay.window_w,
@@ -32,12 +36,18 @@ impl SubtitleOverlay {
             }
         }
 
-        // Fare tekerlegi ile yazi boyutunu hizlica buyutup kucultme
-        let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
-        if scroll_y.abs() > 0.1 {
-            config.overlay.font_size =
-                (config.overlay.font_size + scroll_y * 0.1).clamp(12.0, 64.0);
-            should_save = true;
+        // Fare tekerlegi ile yazi boyutunu hizlica buyutup kucultme (yalnizca kilit acikken)
+        if !config.overlay.is_locked {
+            let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+            if scroll_y.abs() > 0.1 {
+                let base = if config.overlay.font_size.is_finite() {
+                    config.overlay.font_size
+                } else {
+                    24.0
+                };
+                config.overlay.font_size = (base + scroll_y * 0.1).clamp(14.0, 48.0);
+                should_save = true;
+            }
         }
 
         // Eger altyazi bos ise ekranda hicbir sey cizme (%100 saydam/gorunmez)
@@ -48,7 +58,7 @@ impl SubtitleOverlay {
             return;
         }
 
-        let bg_alpha = (config.overlay.bg_opacity.clamp(0.0, 1.0) * 255.0) as u8;
+        let bg_alpha = (config.overlay.bg_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
         let bg_color = Color32::from_rgba_unmultiplied(
             config.overlay.bg_color_rgb[0],
             config.overlay.bg_color_rgb[1],
@@ -68,11 +78,14 @@ impl SubtitleOverlay {
                 let full_rect = ui.max_rect();
                 let area_rect = full_rect.shrink2(egui::vec2(10.0, 6.0));
 
-                let font_id = egui::FontId::new(
-                    config.overlay.font_size.round(),
-                    egui::FontFamily::Name("subtitle_bold".into()),
-                );
-                let max_width = area_rect.width().max(120.0);
+                let font_size = if config.overlay.font_size.is_finite() {
+                    config.overlay.font_size.clamp(14.0, 48.0).round()
+                } else {
+                    24.0
+                };
+                let font_id =
+                    egui::FontId::new(font_size, egui::FontFamily::Name("subtitle_bold".into()));
+                let max_width = area_rect.width().max(40.0);
 
                 let galley = ui.painter().layout(
                     current_subtitle.to_string(),
@@ -95,45 +108,46 @@ impl SubtitleOverlay {
                 let text_rect = Rect::from_min_size(pos, text_size);
                 let hit_rect = text_rect.expand2(egui::vec2(14.0, 8.0));
 
-                // Metni secili alan icinde fareyle istedigimiz yere surukleyip konumlandirma
-                let drag_resp = ui.interact(
-                    hit_rect,
-                    egui::Id::new("subtitle_text_pos_drag"),
-                    Sense::click_and_drag(),
-                );
+                // Yalnızca kilit açıkken metni sürükleyerek konumlandırmaya izin ver
+                let mut is_dragging = false;
+                if !config.overlay.is_locked {
+                    let drag_resp = ui.interact(
+                        hit_rect,
+                        egui::Id::new("subtitle_text_pos_drag"),
+                        Sense::click_and_drag(),
+                    );
 
-                if drag_resp.hovered() {
-                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
-                }
+                    if drag_resp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                    }
 
-                if drag_resp.dragged() {
-                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                    let delta = drag_resp.drag_delta();
-                    if delta.x.abs() > 0.0 || delta.y.abs() > 0.0 {
-                        let new_rel_x = (pos.x - area_rect.min.x + delta.x).clamp(0.0, free_w);
-                        let new_rel_y = (pos.y - area_rect.min.y + delta.y).clamp(0.0, free_h);
-                        config.overlay.text_align_x = if free_w > 1.0 {
-                            (new_rel_x / free_w).clamp(0.0, 1.0)
-                        } else {
-                            0.5
-                        };
-                        config.overlay.text_align_y = if free_h > 1.0 {
-                            (new_rel_y / free_h).clamp(0.0, 1.0)
-                        } else {
-                            0.5
-                        };
+                    if drag_resp.dragged() {
+                        is_dragging = true;
+                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                        let delta = drag_resp.drag_delta();
+                        if delta.x.abs() > 0.0 || delta.y.abs() > 0.0 {
+                            if free_w > 1.0 {
+                                let new_rel_x =
+                                    (pos.x - area_rect.min.x + delta.x).clamp(0.0, free_w);
+                                config.overlay.text_align_x = (new_rel_x / free_w).clamp(0.0, 1.0);
+                            }
+                            if free_h > 1.0 {
+                                let new_rel_y =
+                                    (pos.y - area_rect.min.y + delta.y).clamp(0.0, free_h);
+                                config.overlay.text_align_y = (new_rel_y / free_h).clamp(0.0, 1.0);
+                            }
+                        }
+                    }
+
+                    if drag_resp.drag_stopped() {
                         should_save = true;
                     }
                 }
 
-                if drag_resp.drag_stopped() {
-                    should_save = true;
-                }
-
-                let painter = ui.painter();
+                let painter = ui.painter().with_clip_rect(full_rect);
 
                 // Sadece metni fareyle suruklerken secili alanin sinirlarini ince bir kilavuz cizgiyle goster
-                if drag_resp.dragged() {
+                if is_dragging {
                     painter.rect_stroke(
                         full_rect.shrink(1.0),
                         CornerRadius::same(4),
@@ -142,29 +156,13 @@ impl SubtitleOverlay {
                     );
                 }
 
-                // Arka plan opakligi > 0 ise metnin konumlandirildigi yerde arka plan kutusu ciz
+                // Arka plan opakligi > 0 ise secili arka plan rengini kesintisiz sekilde ciz
                 if bg_alpha > 0 {
-                    if bg_alpha < 50 {
-                        for row in &galley.rows {
-                            if row.rect.width() > 1.0 {
-                                let row_screen_rect = row
-                                    .rect
-                                    .translate(pos.to_vec2())
-                                    .expand2(egui::vec2(10.0, 3.0));
-                                painter.rect_filled(
-                                    row_screen_rect,
-                                    CornerRadius::same(5),
-                                    Color32::from_black_alpha(bg_alpha * 3),
-                                );
-                            }
-                        }
-                    } else {
-                        painter.rect_filled(
-                            text_rect.expand2(egui::vec2(12.0, 6.0)),
-                            CornerRadius::same(6),
-                            bg_color,
-                        );
-                    }
+                    painter.rect_filled(
+                        text_rect.expand2(egui::vec2(12.0, 6.0)).intersect(full_rect),
+                        CornerRadius::same(6),
+                        bg_color,
+                    );
                 }
 
                 // 1. Tek katmanli net alt golge (ust uste binip fontu kalinlastirmaz / bozmaz)

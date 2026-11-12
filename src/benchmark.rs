@@ -6,7 +6,7 @@ use image::{Rgba, RgbaImage};
 use std::hint::black_box;
 use std::time::Instant;
 
-#[allow(dead_code)]
+#[derive(Debug, Clone)]
 pub struct BenchmarkReport {
     pub dhash_avg_us: f64,
     pub pixel_diff_avg_us: f64,
@@ -14,6 +14,35 @@ pub struct BenchmarkReport {
     pub binarization_fps: f64,
     pub fuzzy_similarity_avg_us: f64,
     pub failover_latency_us: f64,
+}
+
+impl BenchmarkReport {
+    pub fn print_summary(&self) {
+        println!("\n============================================================");
+        println!("                     BENCHMARK OZETI                        ");
+        println!("============================================================");
+        println!(
+            "1. dHash Tabanli Degisim Kontrolu:  {:.2} us (SIFIR CPU yuk)",
+            self.dhash_avg_us
+        );
+        println!(
+            "2. Piksel Fark Kontrolu:            {:.2} us",
+            self.pixel_diff_avg_us
+        );
+        println!(
+            "3. Metin Benzerlik Eslestirme:      {:.3} us (Gereksiz ceviriyi %90 onler)",
+            self.fuzzy_similarity_avg_us
+        );
+        println!(
+            "4. Altyazi Arka Plan Filtresi:      {:.0} FPS ({:.2} us/kare)",
+            self.binarization_fps, self.binarization_avg_us
+        );
+        println!(
+            "5. Onbellek + Slot Failover Tarama: {:.4} us (Oyunda SIFIR takilma)",
+            self.failover_latency_us
+        );
+        println!("============================================================\n");
+    }
 }
 
 pub fn run_comprehensive_benchmark() -> BenchmarkReport {
@@ -117,7 +146,7 @@ pub fn run_comprehensive_benchmark() -> BenchmarkReport {
         fuzzy_similarity_avg_us
     );
 
-    // 6. Test 5: 10 Slotlu DeepL Failover Rotasyon Gecikmesi (10.000 iterasyon)
+    // 6. Test 5: 10 Slotlu DeepL Failover Rotasyonu (10.000 iterasyon)
     println!("\n[TEST 5/5] 10 Slotlu DeepL Havuz Failover Rotasyonu...");
     let mut config = AppConfig::default();
     for (i, key) in config.deepl_keys.iter_mut().enumerate() {
@@ -131,14 +160,16 @@ pub fn run_comprehensive_benchmark() -> BenchmarkReport {
 
     let failover_iterations = 10_000;
     let t0 = Instant::now();
-    for _ in 0..failover_iterations {
-        // Simule edilmis failover arama: ilk hazir anahtari bul
-        black_box(
-            black_box(&config)
-                .deepl_keys
-                .iter()
-                .position(|k| k.status == KeyStatus::Ready),
-        );
+    for i in 0..failover_iterations {
+        let start_idx = i % config.deepl_keys.len();
+        let total = config.deepl_keys.len();
+        let slot = (0..total)
+            .map(|offset| (start_idx + offset) % total)
+            .find(|&idx| {
+                let k = &config.deepl_keys[idx];
+                !k.key.trim().is_empty() && k.status != KeyStatus::QuotaExceeded
+            });
+        black_box(slot);
     }
     let failover_elapsed = t0.elapsed();
     let failover_latency_us =
@@ -152,33 +183,34 @@ pub fn run_comprehensive_benchmark() -> BenchmarkReport {
         failover_latency_us
     );
 
-    println!("\n============================================================");
-    println!("                     BENCHMARK OZETI                        ");
-    println!("============================================================");
-    println!(
-        "1. dHash Tabanli Degisim Kontrolu:  {:.2} us (SIFIR CPU yuk)",
-        dhash_avg_us
-    );
-    println!(
-        "2. Metin Benzerlik Eslestirme:      {:.3} us (Gereksiz ceviriyi %90 onler)",
-        fuzzy_similarity_avg_us
-    );
-    println!(
-        "3. Altyazi Arka Plan Filtresi:      {:.0} FPS potansiyeli",
-        binarization_fps
-    );
-    println!(
-        "4. DeepL Failover Gecikmesi:        {:.4} us (Oyunda SIFIR takilma)",
-        failover_latency_us
-    );
-    println!("============================================================\n");
-
-    BenchmarkReport {
+    let report = BenchmarkReport {
         dhash_avg_us,
         pixel_diff_avg_us,
         binarization_avg_us,
         binarization_fps,
         fuzzy_similarity_avg_us,
         failover_latency_us,
+    };
+    report.print_summary();
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_benchmark_report_summary_fields() {
+        let report = BenchmarkReport {
+            dhash_avg_us: 2.5,
+            pixel_diff_avg_us: 100.0,
+            binarization_avg_us: 500.0,
+            binarization_fps: 2000.0,
+            fuzzy_similarity_avg_us: 10.0,
+            failover_latency_us: 0.25,
+        };
+        report.print_summary();
+        assert!(report.dhash_avg_us > 0.0);
+        assert!(report.binarization_fps > 0.0);
     }
 }
