@@ -17,7 +17,7 @@ enum CliAction {
     Help,
     Version,
     GameWindow,
-    LiveFieldTest,
+    LiveFieldTest { live: bool, offline: bool },
     TestEmulator { live: bool },
     Benchmark,
     Gui,
@@ -29,8 +29,8 @@ fn print_usage(program: &str) {
     println!("  -h, --help                 Bu yardim mesajini gosterir ve cikar");
     println!("  -V, --version              Surum bilgisini gosterir ve cikar");
     println!("  -t, --test-emulator        Oyun emulatoru + OCR testini offline mock ceviri ile calistirir");
-    println!("      --live                 --test-emulator ile canli ceviri API'si kullanir");
-    println!("      --offline              --test-emulator ile offline mock ceviri kullanir (varsayilan)");
+    println!("      --live                 --test-emulator veya --live-field-test ile canli ceviriyi zorlar");
+    println!("      --offline              --test-emulator veya --live-field-test ile offline mock ceviri kullanir");
     println!("  -b, --benchmark, --test-perf  Algoritma performans benchmark testini calistirir");
     println!("  -l, --live-field-test      Canli masaustu pencere yakalama saha testini calistirir");
     println!("      --game-window          PS5 oyun simule penceresini tek basina baslatir");
@@ -62,7 +62,10 @@ fn parse_cli_action(args: &[String]) -> Result<CliAction, String> {
                 if action.is_some() {
                     return Err(format!("Cakisan CLI secenegi: {}", arg));
                 }
-                action = Some(CliAction::LiveFieldTest);
+                action = Some(CliAction::LiveFieldTest {
+                    live: false,
+                    offline: false,
+                });
             }
             "-t" | "--test-emulator" => {
                 if action.is_some() {
@@ -88,14 +91,18 @@ fn parse_cli_action(args: &[String]) -> Result<CliAction, String> {
 
     match action {
         Some(CliAction::TestEmulator { .. }) => Ok(CliAction::TestEmulator { live: live_flag }),
+        Some(CliAction::LiveFieldTest { .. }) => Ok(CliAction::LiveFieldTest {
+            live: live_flag,
+            offline: offline_flag,
+        }),
         Some(other) => {
             if live_flag || offline_flag {
-                Err("--live/--offline yalnizca --test-emulator ile kullanilabilir".to_string())
+                Err("--live/--offline yalnizca --test-emulator veya --live-field-test ile kullanilabilir".to_string())
             } else {
                 Ok(other)
             }
         }
-        None => Err("--live/--offline yalnizca --test-emulator ile kullanilabilir".to_string()),
+        None => Err("--live/--offline yalnizca --test-emulator veya --live-field-test ile kullanilabilir".to_string()),
     }
 }
 
@@ -123,8 +130,8 @@ async fn main() -> eframe::Result {
             Ok(())
         }
         CliAction::GameWindow => emulator::run_game_simulator_standalone(),
-        CliAction::LiveFieldTest => {
-            if !emulator::run_live_desktop_field_test().await {
+        CliAction::LiveFieldTest { live, offline } => {
+            if !emulator::run_live_desktop_field_test(live, offline).await {
                 std::process::exit(1);
             }
             Ok(())
@@ -192,7 +199,24 @@ mod tests {
         );
         assert_eq!(
             parse_cli_action(&s(&["x-sub", "--live-field-test"])),
-            Ok(CliAction::LiveFieldTest)
+            Ok(CliAction::LiveFieldTest {
+                live: false,
+                offline: false,
+            })
+        );
+        assert_eq!(
+            parse_cli_action(&s(&["x-sub", "-l", "--live"])),
+            Ok(CliAction::LiveFieldTest {
+                live: true,
+                offline: false,
+            })
+        );
+        assert_eq!(
+            parse_cli_action(&s(&["x-sub", "-l", "--offline"])),
+            Ok(CliAction::LiveFieldTest {
+                live: false,
+                offline: true,
+            })
         );
         assert_eq!(
             parse_cli_action(&s(&["x-sub", "--test-emulator"])),

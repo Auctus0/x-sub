@@ -1,8 +1,9 @@
 use crate::capture::{MonitorInfo, ScreenCapture, WindowInfo};
-use crate::config::{AppConfig, KeyStatus};
+use crate::config::{AppConfig, KeyStatus, OverlayConfig};
 use crate::ocr::{
     calculate_image_diff, calculate_text_similarity, clean_ocr_text_for_lang, compute_dhash,
-    hamming_distance, isolate_subtitle_for_ocr, AntiGarbageFilter, WinMediaOcr,
+    enhance_and_upscale_for_ocr, hamming_distance, has_bright_background_glare,
+    isolate_subtitle_for_ocr, AntiGarbageFilter, WinMediaOcr,
 };
 use crate::theme::apply_minimal_dark_theme;
 use crate::translation::TranslationPool;
@@ -39,6 +40,7 @@ pub enum WorkerEvent {
     TestResult {
         slot: usize,
         key: String,
+        characters_used: Option<usize>,
         result: Result<String, String>,
     },
     ErrorStatus(Option<String>),
@@ -172,10 +174,16 @@ impl eframe::App for XSubApp {
                         let _ = self.config.save();
                     }
                 }
-                WorkerEvent::TestResult { slot, key, result } => {
+                WorkerEvent::TestResult {
+                    slot,
+                    key,
+                    characters_used,
+                    result,
+                } => {
                     if slot < self.config.deepl_keys.len()
                         && self.config.deepl_keys[slot].key.trim() == key.trim()
                     {
+                        let prev_status = self.config.deepl_keys[slot].status.clone();
                         let new_status = match &result {
                             Ok(_) => {
                                 if self.config.active_key_index == slot {
@@ -189,12 +197,26 @@ impl eframe::App for XSubApp {
                                     KeyStatus::InvalidAuth
                                 } else if msg.contains("456") || msg.contains("Kota") {
                                     KeyStatus::QuotaExceeded
+                                } else if msg.contains("429") || msg.contains("Hiz Siniri") {
+                                    if matches!(
+                                        prev_status,
+                                        KeyStatus::Active | KeyStatus::Ready | KeyStatus::Untested
+                                    ) {
+                                        prev_status
+                                    } else {
+                                        KeyStatus::Ready
+                                    }
                                 } else {
                                     KeyStatus::NetworkError
                                 }
                             }
                         };
-                        if self.config.deepl_keys[slot].status != new_status {
+                        let chars_changed = characters_used
+                            .is_some_and(|c| self.config.deepl_keys[slot].characters_used != c);
+                        if let Some(c) = characters_used {
+                            self.config.deepl_keys[slot].characters_used = c;
+                        }
+                        if self.config.deepl_keys[slot].status != new_status || chars_changed {
                             self.config.deepl_keys[slot].status = new_status;
                             let _ = self.config.save();
                             force_worker_sync = true;
@@ -236,6 +258,7 @@ impl eframe::App for XSubApp {
             self.config.roi.width,
             self.config.roi.height,
         );
+        let prev_overlay = self.config.overlay.clone();
 
         // 2. Ana Kontrol Penceresi Arayuzu
         let mut state = DashboardState {
@@ -309,11 +332,9 @@ impl eframe::App for XSubApp {
                 .with_decorations(false)
                 .with_always_on_top();
 
-            // Kilitliyken her zaman tiklamalari arkaya gecir;
-            // kilitsiz + calisirken metin bossa yine oyuna gecir, durmusken konumlandirilabilsin.
-            if self.config.overlay.is_locked
-                || (self.is_running && self.translated_text.trim().is_empty())
-            {
+            // Kilitliyken tiklamalari oyuna gecir;
+            // kilitsizken calisiyor olsa bile konumlandirilabilsin ve boyutlandirilabilsin.
+            if self.config.overlay.is_locked {
                 overlay_builder = overlay_builder.with_mouse_passthrough(true);
             }
 
@@ -413,7 +434,8 @@ impl eframe::App for XSubApp {
             || (self.config.pixel_diff_threshold - prev_diff_threshold).abs() > f32::EPSILON
             || self.config.active_key_index != prev_active_key
             || curr_keys != prev_keys
-            || curr_roi != prev_roi;
+            || curr_roi != prev_roi
+            || !overlay_configs_equal(&prev_overlay, &self.config.overlay);
 
         if config_changed {
             let _ = self.config.save();
@@ -432,6 +454,20 @@ impl eframe::App for XSubApp {
         };
         ctx.request_repaint_after(Duration::from_millis(repaint_ms));
     }
+}
+
+fn overlay_configs_equal(a: &OverlayConfig, b: &OverlayConfig) -> bool {
+    (a.font_size - b.font_size).abs() <= f32::EPSILON
+        && (a.bg_opacity - b.bg_opacity).abs() <= f32::EPSILON
+        && a.text_color_rgb == b.text_color_rgb
+        && a.bg_color_rgb == b.bg_color_rgb
+        && (a.window_x - b.window_x).abs() <= f32::EPSILON
+        && (a.window_y - b.window_y).abs() <= f32::EPSILON
+        && (a.window_w - b.window_w).abs() <= f32::EPSILON
+        && (a.window_h - b.window_h).abs() <= f32::EPSILON
+        && a.is_locked == b.is_locked
+        && (a.text_align_x - b.text_align_x).abs() <= f32::EPSILON
+        && (a.text_align_y - b.text_align_y).abs() <= f32::EPSILON
 }
 
 /// Windows API ile yardimci overlay pencerelerinin:
@@ -698,17 +734,22 @@ fn handle_worker_command(
             let evt_tx_clone = evt_tx.clone();
             let slots_clone = testing_slots.clone();
             rt.spawn(async move {
-                let res = pool_clone.test_key(&key).await;
+                let res = pool_clone.test_key_detailed(&key).await;
                 {
                     let mut guard = slots_clone
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     guard.remove(&slot);
                 }
+                let (characters_used, result) = match res {
+                    Ok(rep) => (Some(rep.characters_used), Ok(rep.message)),
+                    Err(err) => (None, Err(err)),
+                };
                 let _ = evt_tx_clone.send(WorkerEvent::TestResult {
                     slot,
                     key,
-                    result: res,
+                    characters_used,
+                    result,
                 });
             });
         }
@@ -739,6 +780,74 @@ fn drain_worker_commands(
             }
         }
     }
+}
+
+fn eval_ocr_candidate(
+    ocr_engine: &WinMediaOcr,
+    img: &RgbaImage,
+    source_lang: &str,
+) -> Option<(String, usize)> {
+    let raw = ocr_engine
+        .recognize_rgba(img.as_raw(), img.width(), img.height())
+        .ok()?;
+    let cleaned = clean_ocr_text_for_lang(&raw, source_lang);
+    let (valid, _) = AntiGarbageFilter::is_valid_subtitle_for_lang(&cleaned, source_lang);
+    if valid {
+        let words = cleaned.split_whitespace().count();
+        Some((cleaned, words))
+    } else {
+        None
+    }
+}
+
+/// Parlak arka plan parlamasi veya kucuk cok satirli oyun altyazilari icin cok asamali
+/// OCR secimi yapar; ham goruntu, yerel kontrast+2x keskinlestirme ve renk izolasyon
+/// ciktilarindan en fazla gecerli kelime iceren temiz metni secer.
+fn recognize_best_subtitle(
+    ocr_engine: &WinMediaOcr,
+    current_image: &RgbaImage,
+    source_lang: &str,
+) -> Result<(bool, String), String> {
+    let raw_text = ocr_engine.recognize_rgba(
+        current_image.as_raw(),
+        current_image.width(),
+        current_image.height(),
+    )?;
+
+    let mut best_cleaned = clean_ocr_text_for_lang(&raw_text, source_lang);
+    let (mut best_valid, _) =
+        AntiGarbageFilter::is_valid_subtitle_for_lang(&best_cleaned, source_lang);
+    let mut best_words = if best_valid {
+        best_cleaned.split_whitespace().count()
+    } else {
+        0
+    };
+
+    let has_glare = has_bright_background_glare(current_image);
+    let small_partial = current_image.height() <= 260 && best_words < 6;
+
+    if !best_valid || has_glare || small_partial {
+        let enhanced = enhance_and_upscale_for_ocr(current_image);
+        if let Some((cleaned, words)) = eval_ocr_candidate(ocr_engine, &enhanced, source_lang) {
+            if !best_valid || words > best_words {
+                best_cleaned = cleaned;
+                best_valid = true;
+                best_words = words;
+            }
+        }
+
+        if !best_valid || (has_glare && best_words < 5) {
+            let isolated = isolate_subtitle_for_ocr(current_image);
+            if let Some((cleaned, words)) = eval_ocr_candidate(ocr_engine, &isolated, source_lang) {
+                if !best_valid || words > best_words {
+                    best_cleaned = cleaned;
+                    best_valid = true;
+                }
+            }
+        }
+    }
+
+    Ok((best_valid, best_cleaned))
 }
 
 /// Arka planda calisan asenkron / senkron isci fonksiyonu
@@ -822,7 +931,7 @@ fn run_worker_thread(
                             let (changed, _ratio) = calculate_image_diff(
                                 prev_img,
                                 &current_image,
-                                state.config.pixel_diff_threshold.max(0.015),
+                                state.config.pixel_diff_threshold.clamp(0.001, 1.0),
                             );
                             changed
                         } else {
@@ -835,51 +944,12 @@ fn run_worker_thread(
                     if should_process {
                         let ocr_res = if let Some(ocr_engine) = &state.ocr {
                             let ocr_start = Instant::now();
-                            let raw_res = ocr_engine.recognize_rgba(
-                                current_image.as_raw(),
-                                current_image.width(),
-                                current_image.height(),
-                            );
                             let source_lang = state.config.source_lang.clone();
-
-                            match raw_res {
-                                Ok(raw_text) => {
-                                    let mut cleaned =
-                                        clean_ocr_text_for_lang(&raw_text, &source_lang);
-                                    let (mut is_valid, _reason) =
-                                        AntiGarbageFilter::is_valid_subtitle_for_lang(
-                                            &cleaned,
-                                            &source_lang,
-                                        );
-
-                                    // Eger ham goruntu karisik arka plan yuzunden okunamadiysa veya
-                                    // cop/gurultu urettiyse, parlak altyazi izole maskesiyle tekrar dene!
-                                    if !is_valid {
-                                        let isolated = isolate_subtitle_for_ocr(&current_image);
-                                        if let Ok(iso_raw) = ocr_engine.recognize_rgba(
-                                            isolated.as_raw(),
-                                            isolated.width(),
-                                            isolated.height(),
-                                        ) {
-                                            let iso_cleaned =
-                                                clean_ocr_text_for_lang(&iso_raw, &source_lang);
-                                            let (iso_valid, _) =
-                                                AntiGarbageFilter::is_valid_subtitle_for_lang(
-                                                    &iso_cleaned,
-                                                    &source_lang,
-                                                );
-                                            if iso_valid {
-                                                cleaned = iso_cleaned;
-                                                is_valid = true;
-                                            }
-                                        }
-                                    }
-
+                            recognize_best_subtitle(ocr_engine, &current_image, &source_lang)
+                                .map(|(is_valid, cleaned)| {
                                     let ocr_ms = ocr_start.elapsed().as_millis() as u64;
-                                    Ok((is_valid, cleaned, ocr_ms))
-                                }
-                                Err(err) => Err(err),
-                            }
+                                    (is_valid, cleaned, ocr_ms)
+                                })
                         } else {
                             Err("OCR motoru hazir degil".to_string())
                         };

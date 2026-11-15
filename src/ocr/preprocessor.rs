@@ -113,6 +113,19 @@ fn is_valid_alnum_game_token(core: &str) -> bool {
     false
 }
 
+fn is_valid_compound_subtoken(part: &str) -> bool {
+    if part.is_empty() || !part.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    let has_alpha = part.chars().any(|c| c.is_ascii_alphabetic());
+    let has_digit = part.chars().any(|c| c.is_ascii_digit());
+    if has_alpha && has_digit {
+        is_valid_alnum_game_token(part)
+    } else {
+        true
+    }
+}
+
 /// Kaynak dile gore OCR metnini temizler.
 pub fn clean_ocr_text_for_lang(raw_text: &str, source_lang: &str) -> String {
     let is_english = source_lang.trim().is_empty()
@@ -195,12 +208,21 @@ pub fn clean_ocr_text(raw_text: &str) -> String {
             }
 
             // Icinde hic sesli harf olmayan 4+ harfli kucuk/karma sessiz yiginlarini ("strk", "bcdf") at;
-            // ancak buyuk harf kisaltmalari ("CTRL", "HDMI") ve bilinen seslenmeleri ("shhh", "hmmm", "psst") koru.
+            // ancak buyuk harf kisaltmalari ("CTRL", "HDMI", "M.C.P.D.") ve bilinen seslenmeleri ("shhh", "hmmm", "psst") koru.
             let has_vowel = core
                 .chars()
                 .any(|c| matches!(c.to_ascii_lowercase(), 'a' | 'e' | 'i' | 'o' | 'u' | 'y'));
-            let all_digits = core.chars().all(|c| c.is_ascii_digit());
-            let all_upper = core.chars().all(|c| c.is_ascii_uppercase());
+            let has_digit = core.chars().any(|c| c.is_ascii_digit());
+            let all_digits = has_digit
+                && core
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || matches!(c, '/' | '-' | '.' | ':' | ','));
+            let has_alpha = core.chars().any(|c| c.is_ascii_alphabetic());
+            let all_upper = has_alpha
+                && core
+                    .chars()
+                    .filter(|c| c.is_ascii_alphabetic())
+                    .all(|c| c.is_ascii_uppercase());
             let lower_core = core.to_ascii_lowercase();
             let is_interjection = matches!(
                 lower_core.as_str(),
@@ -212,10 +234,14 @@ pub fn clean_ocr_text(raw_text: &str) -> String {
             }
 
             // Hem harf hem rakam karisik anlamsiz parazitleri ("1TA5", "a9b") ele,
-            // gecerli oyun/zaman terimlerine ("PS5", "3D", "90s", "5th", "9am") izin ver.
-            let has_alpha = core.chars().any(|c| c.is_ascii_alphabetic());
-            let has_digit = core.chars().any(|c| c.is_ascii_digit());
-            if has_alpha && has_digit && !is_valid_alnum_game_token(core) {
+            // gecerli oyun/zaman terimlerine ("PS5", "PS5/PS4", "24/7", "3D", "90s", "5th", "9am") izin ver.
+            let is_compound_valid = (core.contains('/') || core.contains('-'))
+                && core.split(['/', '-']).all(is_valid_compound_subtoken);
+            if has_alpha
+                && has_digit
+                && !is_valid_alnum_game_token(core)
+                && !is_compound_valid
+            {
                 continue;
             }
 
@@ -385,5 +411,30 @@ mod tests {
         let raw = "Hâlâ&nbsp;kâr&hellip; &amp;lt;tag&amp;gt; &#x27;Test&#39;\nİkinci satır.";
         let clean = sanitize_turkish_translation(raw);
         assert_eq!(clean, "Hâlâ kâr... &lt;tag&gt; 'Test'\nİkinci satır.");
+    }
+
+    #[test]
+    fn test_clean_ocr_text_preserves_gta6_multiline_and_compound_tokens() {
+        let gta_raw = concat!(
+            "THIS BUILD IS ACTUALLY RECENT AND THE GAME IS NOT READY AT ALL\n",
+            "SONY AND ROCKSTAR ARE KILLING YOUR RIGHT TO OWN AND RESELL YOUR GAMES\n",
+            "AND ROCKSTAR IS KILLING THEIR OWN EMPLOYEES TOO. THE WORK REQUIRED TO REACH GOLD\n",
+            "IS WAY TOO MUCH FOR SO LITTLE TIME LEFT. TRADING VOLUME/PRICE IS HOW CL MEASURES YOUR SUPPORT\n",
+            "CL WILL NOT CONTINUE WITHOUT SUPPORT. YOU DECIDE."
+        );
+        let cleaned = clean_ocr_text(gta_raw);
+        assert!(cleaned.contains("VOLUME/PRICE"));
+        assert!(cleaned.contains("YOU DECIDE."));
+        assert_eq!(
+            cleaned,
+            "THIS BUILD IS ACTUALLY RECENT AND THE GAME IS NOT READY AT ALL \
+             SONY AND ROCKSTAR ARE KILLING YOUR RIGHT TO OWN AND RESELL YOUR GAMES \
+             AND ROCKSTAR IS KILLING THEIR OWN EMPLOYEES TOO. THE WORK REQUIRED TO REACH GOLD \
+             IS WAY TOO MUCH FOR SO LITTLE TIME LEFT. TRADING VOLUME/PRICE IS HOW CL MEASURES YOUR SUPPORT \
+             CL WILL NOT CONTINUE WITHOUT SUPPORT. YOU DECIDE."
+        );
+
+        let compounds = clean_ocr_text("PS5/PS4 24/7 M.C.P.D. F-16 AK-47 1TA5-x");
+        assert_eq!(compounds, "PS5/PS4 24/7 M.C.P.D. F-16 AK-47");
     }
 }

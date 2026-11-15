@@ -1,5 +1,5 @@
 use crate::config::AppConfig;
-use crate::emulator::scenes::{get_standard_game_scenes, GameScene, GameScreenRenderer};
+use crate::emulator::{get_standard_game_scenes, GameScene, GameScreenRenderer};
 use crate::ocr::{
     calculate_text_similarity, clean_ocr_text, sanitize_turkish_translation, AntiGarbageFilter,
     WinMediaOcr,
@@ -60,10 +60,8 @@ pub async fn run_automated_emulator_test(live_translate: bool) -> bool {
     }
 
     let scenes = get_standard_game_scenes();
-    let mut config = AppConfig {
-        fallback_to_google: true,
-        ..Default::default()
-    };
+    let mut config = AppConfig::load();
+    config.fallback_to_google = true;
 
     let pool = TranslationPool::new();
 
@@ -75,6 +73,7 @@ pub async fn run_automated_emulator_test(live_translate: bool) -> bool {
             return false;
         }
     };
+    println!("Windows OCR Motoru Hazir: {}\n", ocr.current_language());
 
     let mut passed_count = 0;
     let total_scenes = scenes.len();

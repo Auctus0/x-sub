@@ -2,6 +2,7 @@
 name = "x-sub"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "Gercek zamanli ekran OCR ve seffaf altyazi ceviri katmani (Windows)"
 
 [dependencies]

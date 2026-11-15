@@ -21,8 +21,10 @@ pub struct ControlWindow {
     pub active_tab: ActiveTab,
     pub key_manager_view: KeyManagerView,
     test_window_child: Option<Child>,
-    cached_has_en_ocr: Option<bool>,
+    cached_ocr_lang: Option<Result<String, String>>,
     last_save_error: Option<String>,
+    window_combo_rect: Option<egui::Rect>,
+    window_popup_was_open: bool,
 }
 
 impl Default for ControlWindow {
@@ -31,8 +33,10 @@ impl Default for ControlWindow {
             active_tab: ActiveTab::Dashboard,
             key_manager_view: KeyManagerView::default(),
             test_window_child: None,
-            cached_has_en_ocr: None,
+            cached_ocr_lang: None,
             last_save_error: None,
+            window_combo_rect: None,
+            window_popup_was_open: false,
         }
     }
 }
@@ -56,11 +60,6 @@ pub struct DashboardState<'a> {
     pub monitors: &'a [MonitorInfo],
     pub windows: &'a mut Vec<WindowInfo>,
     pub last_error: Option<&'a str>,
-}
-
-fn is_own_window(w: &WindowInfo) -> bool {
-    let t = w.title.trim().to_lowercase();
-    t == "x-sub" || t.starts_with("x-sub ")
 }
 
 fn target_monitor_geom(
@@ -212,7 +211,10 @@ impl ControlWindow {
                     .iter()
                     .find(|m| m.index == config.target_monitor_index)
                     .or_else(|| state.monitors.get(config.target_monitor_index))
-                    .map(|m| format!("#{} ({}x{})", m.index, m.width, m.height))
+                    .map(|m| {
+                        let primary = if m.is_primary { " (Ana)" } else { "" };
+                        format!("#{} ({}x{}){}", m.index, m.width, m.height, primary)
+                    })
                     .unwrap_or_else(|| "#0".to_string());
 
                 egui::ComboBox::from_id_salt("monitor_select")
@@ -220,7 +222,9 @@ impl ControlWindow {
                     .selected_text(current_monitor_name)
                     .show_ui(ui, |ui| {
                         for m in state.monitors {
-                            let label = format!("#{} {} ({}x{})", m.index, m.name, m.width, m.height);
+                            let primary = if m.is_primary { " (Ana)" } else { "" };
+                            let label =
+                                format!("#{} {}{} ({}x{})", m.index, m.name, primary, m.width, m.height);
                             if ui
                                 .selectable_value(&mut config.target_monitor_index, m.index, label)
                                 .clicked()
@@ -232,7 +236,7 @@ impl ControlWindow {
                     });
             });
 
-            // Pencere Secimi (Sadece acilir kutuya tiklandiginda pencereleri yeniler; UI takilmasini onler)
+            // Pencere Secimi (Acilir kutuya tiklanir tiklanmaz ayni karede listeyi yeniler)
             ui.horizontal(|ui| {
                 ui.add_sized(
                     [label_w, 22.0],
@@ -248,6 +252,18 @@ impl ControlWindow {
                     raw_win_name.to_string()
                 };
 
+                let mut refreshed_windows = false;
+                if !self.window_popup_was_open {
+                    if let Some(prev_rect) = self.window_combo_rect {
+                        if ui.rect_contains_pointer(prev_rect)
+                            && ui.input(|i| i.pointer.primary_released())
+                        {
+                            *state.windows = ScreenCapture::list_windows();
+                            refreshed_windows = true;
+                        }
+                    }
+                }
+
                 let combo_resp = egui::ComboBox::from_id_salt("window_select")
                     .width(ui.available_width())
                     .selected_text(short_win_name)
@@ -259,20 +275,32 @@ impl ControlWindow {
                             config.target_window_title = None;
                             should_save = true;
                         }
-                        for w in state.windows.iter().filter(|w| !is_own_window(w)) {
+                        for w in state.windows.iter() {
                             let is_sel = config.target_window_title.as_ref() == Some(&w.title);
-                            if ui.selectable_label(is_sel, &w.title).clicked() {
+                            let app_label = if w.app_name.trim().is_empty() {
+                                "Bilinmiyor"
+                            } else {
+                                w.app_name.trim()
+                            };
+                            if ui
+                                .selectable_label(is_sel, &w.title)
+                                .on_hover_text(format!(
+                                    "Uygulama: {}\nBoyut: {}x{} px\nPencere ID: {}",
+                                    app_label, w.width, w.height, w.id
+                                ))
+                                .clicked()
+                            {
                                 config.target_window_title = Some(w.title.clone());
                                 should_save = true;
                             }
                         }
                     });
 
-                if combo_resp.response.clicked() {
-                    *state.windows = ScreenCapture::list_windows()
-                        .into_iter()
-                        .filter(|w| !is_own_window(w))
-                        .collect();
+                self.window_combo_rect = Some(combo_resp.response.rect);
+                self.window_popup_was_open = combo_resp.inner.is_some();
+                if !refreshed_windows && combo_resp.response.clicked() {
+                    *state.windows = ScreenCapture::list_windows();
+                    ui.ctx().request_repaint();
                 }
             });
 
@@ -537,7 +565,7 @@ impl ControlWindow {
 
                         if ui.add_sized([w, 25.0], btn).clicked() {
                             if tab == ActiveTab::OverlaySettings && self.active_tab != tab {
-                                self.cached_has_en_ocr = None;
+                                self.cached_ocr_lang = None;
                             }
                             self.active_tab = tab;
                         }
@@ -625,17 +653,24 @@ impl ControlWindow {
                     self.key_manager_view.render(ui, config, test_trigger);
                 }
                 ActiveTab::OverlaySettings => {
-                    self.render_settings_box(ui, config);
+                    self.render_settings_box(ui, config, state.monitors);
                 }
             });
     }
 
-    fn render_settings_box(&mut self, ui: &mut Ui, config: &mut AppConfig) {
-        let has_english = *self.cached_has_en_ocr.get_or_insert_with(|| {
-            WinMediaOcr::get_available_languages()
-                .iter()
-                .any(|l| l.to_lowercase().starts_with("en"))
-        });
+    fn render_settings_box(
+        &mut self,
+        ui: &mut Ui,
+        config: &mut AppConfig,
+        monitors: &[MonitorInfo],
+    ) {
+        let ocr_status = self
+            .cached_ocr_lang
+            .get_or_insert_with(|| {
+                WinMediaOcr::new(&config.source_lang)
+                    .map(|engine| engine.current_language().to_string())
+            })
+            .clone();
 
         let mut test_running = false;
         if let Some(ref mut child) = self.test_window_child {
@@ -650,121 +685,258 @@ impl ControlWindow {
             let label_w = 120.0;
             ui.spacing_mut().item_spacing.y = 7.0;
 
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [label_w, 22.0],
-                    egui::Label::new(RichText::new("Arka Plan Opaklığı").color(COLOR_TEXT_MUTED)),
-                );
-                let mut pct = (config.overlay.bg_opacity * 100.0).round() as u32;
-                ui.style_mut().spacing.slider_width = (ui.available_width() - 55.0).max(60.0);
-                if ui
-                    .add(egui::Slider::new(&mut pct, 0..=100).suffix(" %"))
-                    .changed()
-                {
-                    config.overlay.bg_opacity = pct as f32 / 100.0;
-                    changed = true;
-                }
-            });
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [label_w, 22.0],
+                            egui::Label::new(
+                                RichText::new("Arka Plan Opaklığı").color(COLOR_TEXT_MUTED),
+                            ),
+                        );
+                        let mut pct = (config.overlay.bg_opacity * 100.0).round() as u32;
+                        ui.style_mut().spacing.slider_width =
+                            (ui.available_width() - 55.0).max(60.0);
+                        if ui
+                            .add(egui::Slider::new(&mut pct, 0..=100).suffix(" %"))
+                            .changed()
+                        {
+                            config.overlay.bg_opacity = pct as f32 / 100.0;
+                            changed = true;
+                        }
+                    });
 
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [label_w, 22.0],
-                    egui::Label::new(RichText::new("Silme Gecikmesi").color(COLOR_TEXT_MUTED)),
-                );
-                ui.style_mut().spacing.slider_width = (ui.available_width() - 62.0).max(60.0);
-                if ui
-                    .add(
-                        egui::Slider::new(&mut config.clear_delay_ms, 50..=1500)
-                            .step_by(50.0)
-                            .suffix(" ms"),
-                    )
-                    .changed()
-                {
-                    changed = true;
-                }
-            });
-
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [label_w, 22.0],
-                    egui::Label::new(RichText::new("Tarama Hızı").color(COLOR_TEXT_MUTED)),
-                );
-                ui.style_mut().spacing.slider_width = (ui.available_width() - 62.0).max(60.0);
-                if ui
-                    .add(
-                        egui::Slider::new(&mut config.capture_interval_ms, 50..=500)
-                            .step_by(10.0)
-                            .suffix(" ms"),
-                    )
-                    .changed()
-                {
-                    changed = true;
-                }
-            });
-
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [label_w, 22.0],
-                    egui::Label::new(RichText::new("Maks. Kalma").color(COLOR_TEXT_MUTED)),
-                );
-                ui.style_mut().spacing.slider_width = (ui.available_width() - 55.0).max(60.0);
-                if ui
-                    .add(egui::Slider::new(&mut config.max_hold_timeout_secs, 2..=15).suffix(" sn"))
-                    .changed()
-                {
-                    changed = true;
-                }
-            });
-
-            ui.horizontal(|ui| {
-                if ui
-                    .checkbox(
-                        &mut config.auto_clear_subtitles,
-                        "Altyazı bitince ekrandan otomatik sil",
-                    )
-                    .changed()
-                {
-                    changed = true;
-                }
-            });
-
-            ui.separator();
-
-            ui.horizontal(|ui| {
-                if has_english {
-                    ui.label(RichText::new("Windows OCR: en-US Hazır").color(COLOR_STATUS_OK));
-                } else {
-                    ui.label(RichText::new("Windows OCR: en-US Eksik").color(COLOR_STATUS_WARN));
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let btn_lbl = if test_running {
-                        "Testi Kapat"
-                    } else {
-                        "Test Penceresi"
-                    };
-                    if ui.button(btn_lbl).clicked() {
-                        if test_running {
-                            if let Some(ref mut child) = self.test_window_child {
-                                let _ = child.kill();
-                                let _ = child.wait();
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [label_w, 22.0],
+                            egui::Label::new(RichText::new("Renkler").color(COLOR_TEXT_MUTED)),
+                        );
+                        ui.label(RichText::new("Yazı").color(COLOR_TEXT_NORMAL));
+                        if ui
+                            .color_edit_button_srgb(&mut config.overlay.text_color_rgb)
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Zemin").color(COLOR_TEXT_NORMAL));
+                        if ui
+                            .color_edit_button_srgb(&mut config.overlay.bg_color_rgb)
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Sıfırla").clicked() {
+                                config.overlay.text_color_rgb = [255, 255, 255];
+                                config.overlay.bg_color_rgb = [18, 18, 18];
+                                changed = true;
                             }
-                            self.test_window_child = None;
-                        } else if let Ok(exe_path) = std::env::current_exe() {
-                            match Command::new(exe_path).arg("--game-window").spawn() {
-                                Ok(child) => {
-                                    self.test_window_child = Some(child);
-                                    self.last_save_error = None;
+                        });
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [label_w, 22.0],
+                            egui::Label::new(
+                                RichText::new("Değişim Hassasiyeti").color(COLOR_TEXT_MUTED),
+                            ),
+                        );
+                        let mut diff_pct = (config.pixel_diff_threshold * 100.0).clamp(0.5, 10.0);
+                        ui.style_mut().spacing.slider_width =
+                            (ui.available_width() - 58.0).max(60.0);
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut diff_pct, 0.5..=10.0)
+                                    .step_by(0.5)
+                                    .suffix(" %"),
+                            )
+                            .on_hover_text(
+                                "Yakalanan bölgede yeni OCR taramasını tetikleyen minimum piksel değişim oranı.",
+                            )
+                            .changed()
+                        {
+                            config.pixel_diff_threshold = (diff_pct / 100.0).clamp(0.005, 0.10);
+                            changed = true;
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [label_w, 22.0],
+                            egui::Label::new(
+                                RichText::new("Silme Gecikmesi").color(COLOR_TEXT_MUTED),
+                            ),
+                        );
+                        ui.style_mut().spacing.slider_width =
+                            (ui.available_width() - 62.0).max(60.0);
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut config.clear_delay_ms, 50..=1500)
+                                    .step_by(50.0)
+                                    .suffix(" ms"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [label_w, 22.0],
+                            egui::Label::new(
+                                RichText::new("Tarama Hızı").color(COLOR_TEXT_MUTED),
+                            ),
+                        );
+                        ui.style_mut().spacing.slider_width =
+                            (ui.available_width() - 62.0).max(60.0);
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut config.capture_interval_ms, 50..=500)
+                                    .step_by(10.0)
+                                    .suffix(" ms"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [label_w, 22.0],
+                            egui::Label::new(
+                                RichText::new("Maks. Kalma").color(COLOR_TEXT_MUTED),
+                            ),
+                        );
+                        ui.style_mut().spacing.slider_width =
+                            (ui.available_width() - 55.0).max(60.0);
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut config.max_hold_timeout_secs, 2..=15)
+                                    .suffix(" sn"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(
+                                &mut config.auto_clear_subtitles,
+                                "Altyazı bitince ekrandan otomatik sil",
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+
+                    ui.separator();
+
+                    ui.horizontal(|ui| {
+                        match &ocr_status {
+                            Ok(lang_tag) => {
+                                let req_prefix = config.source_lang.trim().to_ascii_lowercase();
+                                let matches_req = req_prefix.is_empty()
+                                    || lang_tag.to_ascii_lowercase().starts_with(&req_prefix);
+                                if matches_req {
+                                    ui.label(
+                                        RichText::new(format!("Windows OCR: {} Hazır", lang_tag))
+                                            .color(COLOR_STATUS_OK),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Windows OCR: {} (Yedek)",
+                                            lang_tag
+                                        ))
+                                        .color(COLOR_STATUS_WARN),
+                                    );
                                 }
-                                Err(err) => {
-                                    self.last_save_error =
-                                        Some(format!("Test penceresi açılamadı: {}", err));
-                                }
+                            }
+                            Err(_) => {
+                                ui.label(
+                                    RichText::new("Windows OCR: Dil Paketi Eksik")
+                                        .color(COLOR_STATUS_WARN),
+                                );
                             }
                         }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let btn_lbl = if test_running {
+                                "Testi Kapat"
+                            } else {
+                                "Test Penceresi"
+                            };
+                            if ui.button(btn_lbl).clicked() {
+                                if test_running {
+                                    if let Some(ref mut child) = self.test_window_child {
+                                        let _ = child.kill();
+                                        let _ = child.wait();
+                                    }
+                                    self.test_window_child = None;
+                                } else if let Ok(exe_path) = std::env::current_exe() {
+                                    match Command::new(exe_path).arg("--game-window").spawn() {
+                                        Ok(child) => {
+                                            self.test_window_child = Some(child);
+                                            self.last_save_error = None;
+                                        }
+                                        Err(err) => {
+                                            self.last_save_error =
+                                                Some(format!("Test penceresi açılamadı: {}", err));
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    });
+
+                    if test_running {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Test penceresi açık (1080p ROI ile uyumlu).")
+                                    .color(COLOR_TEXT_MUTED),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Testi Hedefle").clicked() {
+                                    let (mon_x, mon_y, mon_w, mon_h, mon_scale) =
+                                        target_monitor_geom(
+                                            monitors,
+                                            config.target_monitor_index,
+                                            ui.ctx().pixels_per_point().max(1.0),
+                                        );
+                                    let roi = preset_roi_for_monitor(
+                                        SubtitleRoi {
+                                            x: 360,
+                                            y: 860,
+                                            width: 1200,
+                                            height: 180,
+                                        },
+                                        (1920, 1080),
+                                        (mon_w, mon_h),
+                                    );
+                                    config.target_window_title =
+                                        Some("PS5 Oyun Ekrani Simulatoru".to_string());
+                                    config.overlay.window_x =
+                                        (mon_x as f32 + roi.x as f32) / mon_scale;
+                                    config.overlay.window_y =
+                                        (mon_y as f32 + roi.y as f32) / mon_scale;
+                                    config.overlay.window_w =
+                                        (roi.width as f32 / mon_scale).max(300.0);
+                                    config.overlay.window_h =
+                                        (roi.height as f32 / mon_scale).max(90.0);
+                                    config.roi = roi;
+                                    changed = true;
+                                }
+                            });
+                        });
                     }
                 });
-            });
         });
 
         if changed {

@@ -3,7 +3,7 @@ use crate::theme::{
     win32_groupbox, COLOR_STATUS_ERR, COLOR_STATUS_OK, COLOR_STATUS_WARN, COLOR_TEXT_MUTED,
     COLOR_TEXT_NORMAL,
 };
-use egui::{RichText, Ui};
+use egui::{RichText, Sense, Ui};
 
 pub struct KeyManagerView {
     pub show_raw_keys: [bool; MAX_DEEPL_KEYS],
@@ -40,6 +40,8 @@ impl KeyManagerView {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let mut should_save = false;
+                    let mut new_active_index: Option<usize> = None;
+                    let mut cleared_active = false;
                     for i in 0..config.deepl_keys.len() {
                         let is_active = i == config.active_key_index;
                         let key_entry = &mut config.deepl_keys[i];
@@ -53,12 +55,20 @@ impl KeyManagerView {
                             } else {
                                 COLOR_TEXT_MUTED
                             };
-                            ui.add_sized(
-                                [20.0, 21.0],
-                                egui::Label::new(
-                                    RichText::new(format!("#{}", i + 1)).color(slot_color),
-                                ),
-                            );
+                            if ui
+                                .add_sized(
+                                    [22.0, 21.0],
+                                    egui::SelectableLabel::new(
+                                        is_active,
+                                        RichText::new(format!("#{}", i + 1)).color(slot_color),
+                                    ),
+                                )
+                                .on_hover_text("Aktif başlangıç anahtarı olarak seç")
+                                .clicked()
+                            {
+                                new_active_index = Some(i);
+                                should_save = true;
+                            }
 
                             let label_resp = ui.add_sized(
                                 [44.0, 21.0],
@@ -69,8 +79,8 @@ impl KeyManagerView {
                                 should_save = true;
                             }
 
-                            // Sabit sutunlar: 20 + 44 + 44 + 44 + 32 + 24 + (6 * 4 = 24) = 232px
-                            let key_w = (ui.available_width() - 236.0).max(36.0);
+                            // Sabit sutunlar: 22 + 44 + 44 + 44 + 32 + 24 + (6 * 4 = 24) = 234px
+                            let key_w = (ui.available_width() - 238.0).max(36.0);
                             let show_raw = self.show_raw_keys.get(i).copied().unwrap_or(false);
                             let key_resp = ui.add_sized(
                                 [key_w, 21.0],
@@ -120,8 +130,14 @@ impl KeyManagerView {
                             };
                             ui.add_sized(
                                 [44.0, 21.0],
-                                egui::Label::new(RichText::new(status_text).color(status_color)),
-                            );
+                                egui::Label::new(RichText::new(status_text).color(status_color))
+                                    .sense(Sense::hover()),
+                            )
+                            .on_hover_text(format!(
+                                "Durum: {}\nKullanılan: {} karakter",
+                                key_entry.status.as_str(),
+                                key_entry.characters_used
+                            ));
 
                             let is_empty = key_entry.key.trim().is_empty();
                             if ui
@@ -143,6 +159,9 @@ impl KeyManagerView {
                                 key_entry.key.clear();
                                 key_entry.status = KeyStatus::Untested;
                                 key_entry.characters_used = 0;
+                                if is_active {
+                                    cleared_active = true;
+                                }
                                 if let Some(flag) = self.show_raw_keys.get_mut(i) {
                                     *flag = false;
                                 }
@@ -156,6 +175,23 @@ impl KeyManagerView {
                                 should_save = true;
                             }
                         });
+                    }
+                    if let Some(new_idx) = new_active_index {
+                        config.active_key_index = new_idx;
+                        for (j, k) in config.deepl_keys.iter_mut().enumerate() {
+                            if j != new_idx && k.status == KeyStatus::Active {
+                                k.status = KeyStatus::Ready;
+                            } else if j == new_idx && k.status == KeyStatus::Ready {
+                                k.status = KeyStatus::Active;
+                            }
+                        }
+                    } else if cleared_active {
+                        let next_filled = config
+                            .deepl_keys
+                            .iter()
+                            .position(|k| !k.key.trim().is_empty())
+                            .unwrap_or(0);
+                        config.active_key_index = next_filled;
                     }
                     if should_save {
                         self.last_save_error = config.save().err();

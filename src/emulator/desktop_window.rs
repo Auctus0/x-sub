@@ -1,4 +1,4 @@
-use crate::emulator::scenes::{get_standard_game_scenes, GameScene, GameScreenRenderer};
+use crate::emulator::{get_standard_game_scenes, GameScene, GameScreenRenderer};
 use image::RgbaImage;
 use std::mem;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,9 +10,10 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, HBRUSH, PAINTSTRUCT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, PostQuitMessage,
-    RegisterClassW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, MSG, SW_SHOW, WM_DESTROY,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_PAINT, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW,
+    GetSystemMetrics, PostQuitMessage, RegisterClassW, ShowWindow, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW, MSG, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_PAINT, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 static CURRENT_SCENE_INDEX: AtomicUsize = AtomicUsize::new(0);
@@ -230,16 +231,32 @@ pub fn run_game_simulator_standalone() -> eframe::Result {
             return Ok(());
         }
 
+        let screen_w = GetSystemMetrics(SM_CXSCREEN);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN);
+        let win_w = 1280;
+        let win_h = 720;
+        // Varsayilan 1080p ROI (360, 860, 1200x180) ile ortusecek alt-orta konum (1920x1080'de 320, 260)
+        let win_x = if screen_w > win_w {
+            (screen_w - win_w) / 2
+        } else {
+            0
+        };
+        let win_y = if screen_h > win_h {
+            (screen_h - win_h - 100).max(0)
+        } else {
+            0
+        };
+
         let window_title = w!("PS5 Oyun Ekrani Simulatoru");
         let hwnd = match CreateWindowExW(
             windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
             class_name,
             window_title,
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            100,
-            100,
-            1280,
-            720,
+            win_x,
+            win_y,
+            win_w,
+            win_h,
             HWND::default(),
             windows::Win32::UI::WindowsAndMessaging::HMENU::default(),
             wc.hInstance,

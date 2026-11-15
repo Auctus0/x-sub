@@ -274,13 +274,21 @@ impl RoiSelectorView {
             config.overlay.font_size.round().clamp(14.0, 48.0),
             egui::FontFamily::Name("subtitle_bold".into()),
         );
+        let preview_text_color = Color32::from_rgb(
+            config.overlay.text_color_rgb[0],
+            config.overlay.text_color_rgb[1],
+            config.overlay.text_color_rgb[2],
+        );
         let preview_max_w = self
             .current_rect
             .map(|r| (r.width() - 20.0).max(40.0))
             .unwrap_or(400.0);
-        let preview_galley =
-            ui.painter()
-                .layout(preview_sample.to_string(), preview_font, Color32::WHITE, preview_max_w);
+        let preview_galley = ui.painter().layout(
+            preview_sample.to_string(),
+            preview_font,
+            preview_text_color,
+            preview_max_w,
+        );
         let preview_text_size = preview_galley.size();
         let preview_text_rect = self.current_rect.map(|r| {
             Self::compute_text_preview_rect(
@@ -561,7 +569,12 @@ impl RoiSelectorView {
             painter.rect_filled(
                 t_box,
                 CornerRadius::same(5),
-                Color32::from_rgba_unmultiplied(18, 18, 22, preview_bg_alpha),
+                Color32::from_rgba_unmultiplied(
+                    config.overlay.bg_color_rgb[0],
+                    config.overlay.bg_color_rgb[1],
+                    config.overlay.bg_color_rgb[2],
+                    preview_bg_alpha,
+                ),
             );
             painter.rect_stroke(
                 t_box,
@@ -575,7 +588,7 @@ impl RoiSelectorView {
                 preview_galley.clone(),
                 Color32::BLACK,
             );
-            clipped.galley(t_rect.min, preview_galley, Color32::WHITE);
+            clipped.galley(t_rect.min, preview_galley, preview_text_color);
 
             // Koordinat ve boyut bilgisi etiketi (Monitor-goreli fiziksel piksel)
             let info_text = format!(

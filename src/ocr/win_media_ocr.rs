@@ -4,6 +4,87 @@ use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
 
+#[derive(Debug, Clone)]
+pub struct OcrWordBox {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    #[allow(dead_code)]
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Parcali/sutunlara bolunmus Windows OCR kelime kutularini dikey Y bandina gore
+/// gercek okuma sirasinda (yukaridan asagiya, her satirda soldan saga) yeniden kurar.
+pub fn reconstruct_lines_from_words(words: &[OcrWordBox]) -> String {
+    let mut items: Vec<&OcrWordBox> = words.iter().filter(|w| !w.text.trim().is_empty()).collect();
+    if items.is_empty() {
+        return String::new();
+    }
+
+    items.sort_by(|a, b| {
+        let cy_a = a.y + a.height.max(1.0) * 0.5;
+        let cy_b = b.y + b.height.max(1.0) * 0.5;
+        cy_a.total_cmp(&cy_b).then_with(|| a.x.total_cmp(&b.x))
+    });
+
+    struct RowGroup<'a> {
+        center_y: f32,
+        avg_h: f32,
+        words: Vec<&'a OcrWordBox>,
+    }
+
+    let mut rows: Vec<RowGroup<'_>> = Vec::new();
+    for w in items {
+        let h = w.height.max(1.0);
+        let cy = w.y + h * 0.5;
+
+        let mut best_idx: Option<usize> = None;
+        let mut best_dist = f32::MAX;
+        for (idx, row) in rows.iter().enumerate() {
+            let tol = row.avg_h.max(h).max(8.0) * 0.65;
+            let dist = (cy - row.center_y).abs();
+            if dist <= tol && dist < best_dist {
+                best_dist = dist;
+                best_idx = Some(idx);
+            }
+        }
+
+        if let Some(idx) = best_idx {
+            let row = &mut rows[idx];
+            let n = row.words.len() as f32;
+            row.center_y = (row.center_y * n + cy) / (n + 1.0);
+            row.avg_h = (row.avg_h * n + h) / (n + 1.0);
+            row.words.push(w);
+        } else {
+            rows.push(RowGroup {
+                center_y: cy,
+                avg_h: h,
+                words: vec![w],
+            });
+        }
+    }
+
+    rows.sort_by(|a, b| a.center_y.total_cmp(&b.center_y));
+
+    let mut reconstructed = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        row.words.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let line_text = row
+            .words
+            .into_iter()
+            .map(|w| w.text.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !line_text.is_empty() {
+            reconstructed.push(line_text);
+        }
+    }
+
+    reconstructed.join("\n")
+}
+
 pub struct WinMediaOcr {
     engine: OcrEngine,
     #[allow(dead_code)]
@@ -104,7 +185,6 @@ impl WinMediaOcr {
         })
     }
 
-    #[allow(dead_code)]
     pub fn current_language(&self) -> &str {
         &self.current_lang
     }
@@ -184,6 +264,39 @@ impl WinMediaOcr {
             .get()
             .map_err(|e| format!("OCR sonucu alinamadi: {:?}", e))?;
 
+        let mut words = Vec::new();
+        if let Ok(lines) = ocr_result.Lines() {
+            let line_count = lines.Size().unwrap_or(0);
+            for li in 0..line_count {
+                if let Ok(line) = lines.GetAt(li) {
+                    if let Ok(line_words) = line.Words() {
+                        let word_count = line_words.Size().unwrap_or(0);
+                        for wi in 0..word_count {
+                            if let Ok(word) = line_words.GetAt(wi) {
+                                if let (Ok(w_text), Ok(rect)) = (word.Text(), word.BoundingRect())
+                                {
+                                    words.push(OcrWordBox {
+                                        text: w_text.to_string(),
+                                        x: rect.X,
+                                        y: rect.Y,
+                                        width: rect.Width,
+                                        height: rect.Height,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !words.is_empty() {
+            let reconstructed = reconstruct_lines_from_words(&words);
+            if !reconstructed.is_empty() {
+                return Ok(reconstructed);
+            }
+        }
+
         let text = ocr_result
             .Text()
             .map_err(|e| format!("OCR metin okuma hatasi: {:?}", e))?;
@@ -220,6 +333,119 @@ mod tests {
         assert_eq!(
             WinMediaOcr::select_language_tag(&available, "de").as_deref(),
             Some("en-US")
+        );
+    }
+
+    #[test]
+    fn test_reconstruct_lines_from_words_fixes_column_split_multiline() {
+        // Simulates Windows OCR returning left column lines first (y=60, y=97, y=137)
+        // followed by right column lines (y=22, y=60, y=97, y=137, y=176).
+        let words = vec![
+            OcrWordBox {
+                text: "SONY".to_string(),
+                x: 166.0,
+                y: 60.0,
+                width: 40.0,
+                height: 12.0,
+            },
+            OcrWordBox {
+                text: "AND".to_string(),
+                x: 114.0,
+                y: 97.0,
+                width: 35.0,
+                height: 13.0,
+            },
+            OcrWordBox {
+                text: "IS".to_string(),
+                x: 59.0,
+                y: 137.0,
+                width: 18.0,
+                height: 13.0,
+            },
+            OcrWordBox {
+                text: "TOO".to_string(),
+                x: 122.0,
+                y: 137.0,
+                width: 34.0,
+                height: 13.0,
+            },
+            OcrWordBox {
+                text: "WAY".to_string(),
+                x: 81.0,
+                y: 138.0,
+                width: 35.0,
+                height: 12.0,
+            },
+            // Right column arrived afterwards in OcrResult::Lines()
+            OcrWordBox {
+                text: "READY".to_string(),
+                x: 700.0,
+                y: 22.0,
+                width: 50.0,
+                height: 12.0,
+            },
+            OcrWordBox {
+                text: "ALL".to_string(),
+                x: 786.0,
+                y: 22.0,
+                width: 30.0,
+                height: 13.0,
+            },
+            OcrWordBox {
+                text: "AT".to_string(),
+                x: 760.0,
+                y: 22.0,
+                width: 20.0,
+                height: 12.0,
+            },
+            OcrWordBox {
+                text: "GAMES".to_string(),
+                x: 811.0,
+                y: 60.0,
+                width: 55.0,
+                height: 12.0,
+            },
+            OcrWordBox {
+                text: "YOUR".to_string(),
+                x: 759.0,
+                y: 59.0,
+                width: 45.0,
+                height: 13.0,
+            },
+            OcrWordBox {
+                text: "GOLD".to_string(),
+                x: 876.0,
+                y: 97.0,
+                width: 44.0,
+                height: 13.0,
+            },
+            OcrWordBox {
+                text: "SUPPORT".to_string(),
+                x: 901.0,
+                y: 137.0,
+                width: 65.0,
+                height: 13.0,
+            },
+            OcrWordBox {
+                text: "YOU".to_string(),
+                x: 653.0,
+                y: 176.0,
+                width: 34.0,
+                height: 12.0,
+            },
+            OcrWordBox {
+                text: "DECIDE.".to_string(),
+                x: 695.0,
+                y: 176.0,
+                width: 60.0,
+                height: 13.0,
+            },
+        ];
+
+        let out = reconstruct_lines_from_words(&words);
+        assert_eq!(
+            out,
+            "READY AT ALL\nSONY YOUR GAMES\nAND GOLD\nIS WAY TOO SUPPORT\nYOU DECIDE."
         );
     }
 }

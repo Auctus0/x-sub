@@ -39,6 +39,13 @@ pub struct TranslationResult {
     pub used_engine: String, // Ornek: "DeepL [Slot 1]", "Google Translate"
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeepLKeyTestReport {
+    pub message: String,
+    pub characters_used: usize,
+    pub character_limit: usize,
+}
+
 impl Default for TranslationPool {
     fn default() -> Self {
         Self::new()
@@ -103,6 +110,15 @@ impl TranslationPool {
         }
         let mut map = self.blocked.lock().unwrap_or_else(|e| e.into_inner());
         map.insert(trimmed.to_string(), Instant::now() + dur);
+    }
+
+    fn unblock(&self, key: &str) {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut map = self.blocked.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(trimmed);
     }
 
     fn google_cooldown_remaining(&self) -> Option<Duration> {
@@ -183,16 +199,39 @@ impl TranslationPool {
         }
     }
 
-    /// Tekil bir anahtari test eder (Test Et butonu icin)
-    pub async fn test_key(&self, key: &str) -> Result<String, String> {
+    /// Tekil bir anahtari ayrintili olarak test eder (Test Et butonu icin)
+    pub async fn test_key_detailed(&self, key: &str) -> Result<DeepLKeyTestReport, String> {
         match self.deepl.check_usage(key).await {
-            Ok(usage) => Ok(format!(
-                "Basarili. Kullanim: {} / {} karakter",
-                usage.character_count, usage.character_limit
-            )),
-            Err(DeepLError::QuotaExceeded(msg)) => Err(format!("Kota Doldu: {}", msg)),
-            Err(DeepLError::InvalidAuth(msg)) => Err(format!("Gecersiz Anahtar: {}", msg)),
-            Err(DeepLError::RateLimited(msg)) => Err(format!("Hiz Siniri: {}", msg)),
+            Ok(usage) => {
+                if usage.character_limit > 0 && usage.character_count >= usage.character_limit {
+                    self.block(key, QUOTA_COOLDOWN);
+                    return Err(format!(
+                        "Kota Doldu: {} / {} karakter",
+                        usage.character_count, usage.character_limit
+                    ));
+                }
+                self.unblock(key);
+                Ok(DeepLKeyTestReport {
+                    message: format!(
+                        "Basarili. Kullanim: {} / {} karakter",
+                        usage.character_count, usage.character_limit
+                    ),
+                    characters_used: usage.character_count,
+                    character_limit: usage.character_limit,
+                })
+            }
+            Err(DeepLError::QuotaExceeded(msg)) => {
+                self.block(key, QUOTA_COOLDOWN);
+                Err(format!("Kota Doldu: {}", msg))
+            }
+            Err(DeepLError::InvalidAuth(msg)) => {
+                self.block(key, AUTH_COOLDOWN);
+                Err(format!("Gecersiz Anahtar: {}", msg))
+            }
+            Err(DeepLError::RateLimited(msg)) => {
+                self.block(key, RATE_LIMIT_COOLDOWN);
+                Err(format!("Hiz Siniri: {}", msg))
+            }
             Err(DeepLError::Network(msg)) => Err(format!("Ag Hatasi: {}", msg)),
             Err(DeepLError::Other(code, msg)) => Err(format!("HTTP {}: {}", code, msg)),
         }
@@ -779,13 +818,13 @@ mod tests {
         let (d_url, _) = spawn_mock_deepl();
         let pool = TranslationPool::with_deepl(DeepLClient::with_base_url(&d_url));
 
-        let err_quota = pool.test_key("quota-key").await.unwrap_err();
+        let err_quota = pool.test_key_detailed("quota-key").await.unwrap_err();
         assert!(err_quota.contains("Kota Doldu"));
 
-        let err_auth = pool.test_key("bad-key").await.unwrap_err();
+        let err_auth = pool.test_key_detailed("bad-key").await.unwrap_err();
         assert!(err_auth.contains("Gecersiz Anahtar"));
 
-        let err_rate = pool.test_key("rate-key").await.unwrap_err();
+        let err_rate = pool.test_key_detailed("rate-key").await.unwrap_err();
         assert!(err_rate.contains("Hiz Siniri"));
 
         let mut cfg = cfg_with_keys(&["srv-key", "good-key"]);
@@ -794,5 +833,46 @@ mod tests {
         assert_eq!(ok.used_engine, "DeepL [Slot 2]");
         assert!(pool.is_blocked("srv-key"));
         assert_eq!(cfg.deepl_keys[0].status, KeyStatus::Ready);
+    }
+
+    #[tokio::test]
+    async fn test_test_key_detailed_detects_full_usage_and_reports_count() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = match stream {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("full-usage-key") {
+                    r#"{"character_count":500000,"character_limit":500000}"#
+                } else {
+                    r#"{"character_count":12345,"character_limit":500000}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let url = format!("http://{}", addr);
+        let pool = TranslationPool::with_deepl(DeepLClient::with_base_url(&url));
+
+        let full_err = pool.test_key_detailed("full-usage-key").await.unwrap_err();
+        assert!(full_err.contains("Kota Doldu"));
+        assert!(pool.is_blocked("full-usage-key"));
+
+        let ok_rep = pool.test_key_detailed("healthy-key").await.unwrap();
+        assert_eq!(ok_rep.characters_used, 12345);
+        assert_eq!(ok_rep.character_limit, 500000);
+        assert!(ok_rep.message.contains("12345 / 500000"));
+        assert!(!pool.is_blocked("healthy-key"));
     }
 }

@@ -24,7 +24,6 @@ pub enum KeyStatus {
 }
 
 impl KeyStatus {
-    #[allow(dead_code)]
     pub fn as_str(&self) -> &'static str {
         match self {
             KeyStatus::Ready => "Hazir",

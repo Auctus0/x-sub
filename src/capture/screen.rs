@@ -16,23 +16,30 @@ pub struct MonitorInfo {
     pub y: i32,
     pub width: u32,
     pub height: u32,
-    #[allow(dead_code)]
     pub scale_factor: f32,
-    #[allow(dead_code)]
     pub is_primary: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct WindowInfo {
-    #[allow(dead_code)]
     pub id: u32,
     pub title: String,
-    #[allow(dead_code)]
     pub app_name: String,
-    #[allow(dead_code)]
     pub width: u32,
-    #[allow(dead_code)]
     pub height: u32,
+}
+
+fn is_own_window_title(title: &str) -> bool {
+    let lower = title.trim().to_lowercase();
+    lower == "x-sub" || lower.starts_with("x-sub ")
+}
+
+fn should_include_window(title: &str, is_minimized: bool, width: u32, height: u32) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() || is_minimized || is_own_window_title(trimmed) {
+        return false;
+    }
+    width >= 50 && height >= 50
 }
 
 pub struct ScreenCapture;
@@ -65,20 +72,18 @@ impl ScreenCapture {
             for w in windows {
                 if let Ok(title) = w.title() {
                     let trimmed = title.trim();
-                    if trimmed.is_empty() {
+                    let is_minimized = w.is_minimized().unwrap_or(false);
+                    let width = w.width().unwrap_or(0);
+                    let height = w.height().unwrap_or(0);
+                    if !should_include_window(trimmed, is_minimized, width, height) {
                         continue;
-                    }
-                    if let Ok(is_minimized) = w.is_minimized() {
-                        if is_minimized {
-                            continue;
-                        }
                     }
                     list.push(WindowInfo {
                         id: w.id().unwrap_or(0),
                         title: trimmed.to_string(),
                         app_name: w.app_name().unwrap_or_default(),
-                        width: w.width().unwrap_or(0),
-                        height: w.height().unwrap_or(0),
+                        width,
+                        height,
                     });
                 }
             }
@@ -208,7 +213,6 @@ impl ScreenCapture {
 
     /// Windows GDI (BitBlt) ile masaustunden dogrudan piksel yakalar.
     /// DXGI Desktop Duplication hata verdiginde veya kilitlendiginde %100 calisma garantisi sunar.
-    #[allow(dead_code)]
     pub fn capture_gdi_roi(roi: &SubtitleRoi) -> Result<RgbaImage, String> {
         let x = i32::try_from(roi.x).map_err(|_| "ROI x siniri asiyor".to_string())?;
         let y = i32::try_from(roi.y).map_err(|_| "ROI y siniri asiyor".to_string())?;
@@ -362,5 +366,38 @@ impl ScreenCapture {
         target_monitor
             .capture_image()
             .map_err(|e| format!("Ekran goruntusu alinamadi: {}", e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_window_filtering_excludes_own_tiny_and_minimized() {
+        assert!(!should_include_window("", false, 1280, 720));
+        assert!(!should_include_window("   ", false, 1280, 720));
+        assert!(!should_include_window("X-Sub", false, 640, 315));
+        assert!(!should_include_window(
+            "x-sub Altyazi Katmani",
+            false,
+            1200,
+            160
+        ));
+        assert!(!should_include_window(
+            "x-sub Bolge Secici",
+            false,
+            1920,
+            1080
+        ));
+        assert!(!should_include_window("Tiny Helper", false, 32, 32));
+        assert!(!should_include_window("Minimized Game", true, 1280, 720));
+        assert!(should_include_window(
+            "PS5 Oyun Ekrani Simulatoru",
+            false,
+            1280,
+            720
+        ));
+        assert!(should_include_window("PS Remote Play", false, 1920, 1080));
     }
 }
