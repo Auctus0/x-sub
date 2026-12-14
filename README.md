@@ -1,36 +1,49 @@
 # X-Sub
 
-Ekrandaki veya seçili bir penceredeki (PS Remote Play, OBS, oyunlar) İngilizce altyazıları yakalayıp Windows OCR ile okuyan ve Türkçesini ekran üzerine şeffaf katman olarak yazan masaüstü aracı.
+A real-time screen OCR and click-through subtitle translation overlay for Windows, written in Rust with `egui`.
 
-Harici bir OCR kurulumuna (Tesseract, Python vb.) gerek duymaz; Windows 10/11 içindeki yerleşik `Windows.Media.Ocr` motorunu kullanır.
+X-Sub captures English subtitles from the desktop or a selected window (games, PS Remote Play, OBS, media players), reads them using the built-in `Windows.Media.Ocr` engine with zero external OCR dependencies (no Tesseract or Python required), and renders the translated Turkish subtitles as a transparent overlay on top of the screen.
 
-## Derleme ve Çalıştırma
+The application UI is in Turkish.
 
-Gereksinimler: Windows 10/11 (İngilizce `en-US` OCR dil paketi yüklü olmalı) ve Rust.
+## Features
+
+- **Zero-dependency native OCR**: Uses Windows 10/11 built-in `Windows.Media.Ocr`.
+- **Flexible capture sources**: Capture the full screen or target a specific window.
+- **Region selection & presets**: Draw a custom subtitle region or pick `1080p` / `1440p` presets.
+- **Translation backends**: Free Google Translate support, or DeepL + Google fallback with up to 10 rotating DeepL API keys (automatically switches to the next key or falls back to Google on quota exhaustion).
+- **Interactive overlay**: Drag the subtitle overlay anywhere on screen, adjust font size with the mouse wheel, and persist settings to `config.json`.
+
+## Build from Source
+
+Requirements:
+
+- Windows 10 or Windows 11 with the English (`en-US`) OCR language pack installed
+- Rust stable toolchain (`rustup`)
 
 ```powershell
 cargo build --release
 .\target\release\x-sub.exe
 ```
 
-## Kullanım
+## Usage
 
-1. **Kaynak:** Sol panelden ekranı veya yakalanacak pencereyi seçin.
-2. **Bölge:** `Altyazı Alanı Seç` ile altyazının çıktığı alanı çizin (veya `1080p` / `1440p` hazır şablonlarını kullanın).
-3. **Motor:** Ücretsiz kullanım için `Google Translate`, API anahtarınız varsa `DeepL + Google` seçin. `DeepL (10)` sekmesinden 10 adede kadar anahtar eklenebilir; kota dolduğunda sıradaki anahtara veya Google'a otomatik geçer.
-4. **Başlat:** Sağ alttaki `Başlat` butonuna basın.
+1. **Source**: Select a display or target window from the left panel.
+2. **Region**: Click `Altyazı Alanı Seç` to draw the subtitle capture area, or choose the `1080p` / `1440p` preset.
+3. **Engine**: Choose `Google Translate` for free translation, or `DeepL + Google` if you have API keys. Up to 10 keys can be added under the `DeepL (10)` tab for automatic quota failover.
+4. **Start**: Click `Başlat` in the bottom-right corner.
 
-Ekranda beliren çeviri metnini fareyle tutup istediğiniz yere sürükleyebilir, üzerinde fare tekerleğini çevirerek yazı boyutunu değiştirebilirsiniz. Ayarlar çalışma dizinindeki `config.json` dosyasına kaydedilir.
+Drag the overlay text to reposition it and scroll the mouse wheel over it to resize the font. Configuration is saved to `config.json` in the working directory.
 
-## Test Parametreleri
+## CLI Test Flags
 
 ```powershell
-.\target\release\x-sub.exe --game-window      # Örnek oyun altyazı penceresi açar
-.\target\release\x-sub.exe --live-field-test  # Canlı pencere yakalama testi
-.\target\release\x-sub.exe --test-emulator    # Otomatik OCR ve çeviri testi
-.\target\release\x-sub.exe --benchmark        # Hız testi
+.\target\release\x-sub.exe --game-window      # Opens a mock game subtitle window
+.\target\release\x-sub.exe --live-field-test  # Live window capture test
+.\target\release\x-sub.exe --test-emulator    # Automated OCR and translation test
+.\target\release\x-sub.exe --benchmark        # Performance benchmark
 ```
 
-## Lisans
+## License
 
-MIT
+MIT. See [LICENSE](LICENSE).
