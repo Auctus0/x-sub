@@ -18,27 +18,9 @@ The interface is in Turkish.
 
 ## Pipeline
 
-```mermaid
-flowchart LR
-    Cap["Screen / Window Capture<br/>capture/screen.rs"]
-    Prep["ROI Crop & Preprocess<br/>ocr/preprocessor.rs"]
-    OCR["Windows.Media.Ocr<br/>ocr/win_media_ocr.rs"]
-    Filter["Anti-Garbage Filter<br/>ocr/anti_garbage.rs"]
-    Cache["Translation Cache<br/>translation/cache.rs"]
-    Pool["Translator Pool<br/>translation/pool.rs"]
-    DeepL["DeepL API<br/>up to 10 rotating keys"]
-    Google["Google Translate<br/>free / fallback"]
-    Overlay["Click-Through Overlay<br/>ui/subtitle_overlay.rs"]
-
-    Cap --> Prep --> OCR --> Filter --> Cache
-    Cache -- "Hit" --> Overlay
-    Cache -- "Miss" --> Pool
-    Pool --> DeepL
-    DeepL -- "Quota limit" --> Google
-    Pool --> Google
-    DeepL --> Overlay
-    Google --> Overlay
-```
+<p align="center">
+  <img src="assets/pipeline.svg" alt="X-Sub Pipeline Diagram" width="100%">
+</p>
 
 ## Module Overview
 
