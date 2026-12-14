@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 320" width="920" height="320" role="img" aria-label="X-Sub Pipeline Diagram">
+  <defs>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#3fb950"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#d29922"/>
+    </marker>
+    <marker id="arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#8b949e"/>
+    </marker>
+    <style>
+      .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1; }
+      .panel { fill: #161b22; stroke: #30363d; stroke-width: 1; }
+      .card { fill: #0d1117; stroke: #30363d; stroke-width: 1; }
+      .card-blue { fill: #121d2f; stroke: #1f6feb; stroke-width: 1.2; }
+      .card-green { fill: #0f2419; stroke: #238636; stroke-width: 1.2; }
+      .card-amber { fill: #251d0e; stroke: #9e6a03; stroke-width: 1.2; }
+      .header { font: 600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; letter-spacing: 0.8px; }
+      .stage-tag { font: 600 10px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #7d8590; letter-spacing: 0.6px; }
+      .node-title { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+      .node-sub { font: 400 10.5px ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; fill: #8b949e; }
+      .edge-label { font: 500 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
+    </style>
+  </defs>
+
+  <!-- Outer Canvas -->
+  <rect class="bg" x="0.5" y="0.5" width="919" height="319" rx="10"/>
+  <text class="header" x="24" y="28">X-SUB PIPELINE · REAL-TIME OCR &amp; SUBTITLE TRANSLATION</text>
+  <line x1="24" y1="38" x2="896" y2="38" stroke="#21262d" stroke-width="1"/>
+
+  <!-- Row 1: Capture & OCR -->
+  <text class="stage-tag" x="24" y="60">1 · CAPTURE &amp; NATIVE OCR</text>
+
+  <rect class="card" x="24" y="70" width="190" height="58" rx="7"/>
+  <text class="node-title" x="38" y="94">Screen / Window</text>
+  <text class="node-sub" x="38" y="112">capture/screen.rs (xcap)</text>
+
+  <line x1="214" y1="99" x2="246" y2="99" stroke="#58a6ff" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
+
+  <rect class="card" x="252" y="70" width="190" height="58" rx="7"/>
+  <text class="node-title" x="266" y="94">ROI &amp; Preprocess</text>
+  <text class="node-sub" x="266" y="112">ocr/preprocessor.rs</text>
+
+  <line x1="442" y1="99" x2="474" y2="99" stroke="#58a6ff" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
+
+  <rect class="card-blue" x="480" y="70" width="190" height="58" rx="7"/>
+  <text class="node-title" x="494" y="94">Windows.Media.Ocr</text>
+  <text class="node-sub" x="494" y="112">ocr/win_media_ocr.rs</text>
+
+  <line x1="670" y1="99" x2="702" y2="99" stroke="#58a6ff" stroke-width="1.5" marker-end="url(#arrow-blue)"/>
+
+  <rect class="card" x="708" y="70" width="188" height="58" rx="7"/>
+  <text class="node-title" x="722" y="94">Anti-Garbage Filter</text>
+  <text class="node-sub" x="722" y="112">ocr/anti_garbage.rs</text>
+
+  <!-- Connector from Row 1 (Anti-Garbage) to Row 2 (Cache) -->
+  <path d="M 802 128 L 802 148 L 119 148 L 119 178" fill="none" stroke="#8b949e" stroke-width="1.4" marker-end="url(#arrow-muted)"/>
+
+  <!-- Row 2: Translation & Overlay -->
+  <text class="stage-tag" x="24" y="172">2 · CACHE, TRANSLATION &amp; OVERLAY</text>
+
+  <rect class="card" x="24" y="184" width="190" height="62" rx="7"/>
+  <text class="node-title" x="38" y="210">Translation Cache</text>
+  <text class="node-sub" x="38" y="228">translation/cache.rs</text>
+
+  <!-- Cache Hit bypass directly to Overlay -->
+  <path d="M 119 246 L 119 286 L 802 286 L 802 252" fill="none" stroke="#3fb950" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#arrow-green)"/>
+  <text class="edge-label" x="460" y="279" text-anchor="middle" fill="#3fb950">Cache Hit (instant render)</text>
+
+  <!-- Cache Miss to Pool -->
+  <line x1="214" y1="215" x2="262" y2="215" stroke="#d29922" stroke-width="1.5" marker-end="url(#arrow-amber)"/>
+  <text class="edge-label" x="238" y="206" text-anchor="middle" fill="#d29922">Miss</text>
+
+  <!-- Translator Pool Panel -->
+  <rect class="panel" x="268" y="172" width="388" height="90" rx="8"/>
+  <text class="stage-tag" x="282" y="190">TRANSLATOR POOL · translation/pool.rs</text>
+
+  <rect class="card-amber" x="282" y="200" width="170" height="48" rx="6"/>
+  <text class="node-title" x="294" y="220">DeepL API</text>
+  <text class="node-sub" x="294" y="236">up to 10 rotating keys</text>
+
+  <line x1="452" y1="224" x2="480" y2="224" stroke="#d29922" stroke-width="1.4" marker-end="url(#arrow-amber)"/>
+  <text class="edge-label" x="466" y="214" text-anchor="middle" fill="#d29922">456</text>
+
+  <rect class="card" x="486" y="200" width="156" height="48" rx="6"/>
+  <text class="node-title" x="498" y="220">Google Translate</text>
+  <text class="node-sub" x="498" y="236">free / quota fallback</text>
+
+  <!-- Pool -> Overlay -->
+  <line x1="656" y1="215" x2="702" y2="215" stroke="#3fb950" stroke-width="1.5" marker-end="url(#arrow-green)"/>
+
+  <!-- Overlay -->
+  <rect class="card-green" x="708" y="184" width="188" height="62" rx="7"/>
+  <text class="node-title" x="722" y="210">Click-Through Overlay</text>
+  <text class="node-sub" x="722" y="228">ui/subtitle_overlay.rs</text>
+</svg>
